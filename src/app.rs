@@ -222,6 +222,16 @@ impl MyCass {
         ui.label(egui::RichText::new("Tilt pivots on the secondary vertex.").weak().small());
 
         ui.add_space(8.0);
+        ui.label(egui::RichText::new("Primary").strong());
+        number_row(ui, "Tilt about x", &mut mis.primary_tilt_x_arcmin, 0.05, -120.0, 120.0, " arcmin");
+        number_row(ui, "Tilt about y", &mut mis.primary_tilt_y_arcmin, 0.05, -120.0, 120.0, " arcmin");
+        ui.label(
+            egui::RichText::new("Tilt pivots on the primary vertex. The camera stays on the tube axis.")
+                .weak()
+                .small(),
+        );
+
+        ui.add_space(8.0);
         ui.label(egui::RichText::new("Star test").strong());
         number_row(ui, "Focuser travel ±δ", &mut self.star.defocus_mm, 0.02, 0.0, 50.0, " mm");
         number_row(ui, "Star field x", &mut self.star.field_arcmin.0, 0.1, -600.0, 600.0, " arcmin");

@@ -663,6 +663,34 @@ mod tests {
     }
 
     #[test]
+    fn primary_tilt_adds_coma_and_moves_the_star() {
+        let tilt = |arcmin| {
+            run(
+                Misalignment {
+                    primary_tilt_y_arcmin: arcmin,
+                    ..Misalignment::default()
+                },
+                1.0,
+            )
+        };
+        let plus = tilt(3.0);
+        let minus = tilt(-3.0);
+        assert!(plus.warning.is_none(), "{:?}", plus.warning);
+        assert!(plus.pointing_shift_arcsec > 1.0, "{}", plus.pointing_shift_arcsec);
+        assert!(plus.rms_spot_um > 1.0, "{}", plus.rms_spot_um);
+        // Flipping the tilt mirrors the pattern about the y axis.
+        assert!(
+            ((plus.pointing_shift_arcsec - minus.pointing_shift_arcsec) / plus.pointing_shift_arcsec)
+                .abs()
+                < 0.01
+        );
+        assert!(((plus.rms_spot_um - minus.rms_spot_um) / plus.rms_spot_um).abs() < 0.05);
+        let (px, py, _) = moments(&plus.extra);
+        let (mx, my, _) = moments(&minus.extra);
+        assert!((px + mx).abs() < 0.5 && (py - my).abs() < 0.5, "{px},{py} vs {mx},{my}");
+    }
+
+    #[test]
     fn despace_shifts_best_focus() {
         let design = classical();
         let m = design.magnification;

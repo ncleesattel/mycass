@@ -88,7 +88,7 @@ impl Ray {
     }
 }
 
-/// How the secondary sits relative to the primary.
+/// How the mirrors sit relative to the tube axis, which the camera follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Misalignment {
     pub decenter_x_mm: f64,
@@ -99,12 +99,17 @@ pub struct Misalignment {
     pub tilt_x_arcmin: f64,
     /// Rotation about the y axis through the secondary vertex.
     pub tilt_y_arcmin: f64,
+    /// Rotation about the x axis through the primary vertex.
+    pub primary_tilt_x_arcmin: f64,
+    /// Rotation about the y axis through the primary vertex.
+    pub primary_tilt_y_arcmin: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Mat3([[f64; 3]; 3]);
 
 impl Mat3 {
+    #[cfg(test)]
     const IDENTITY: Mat3 = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
 
     fn rot_x(angle: f64) -> Mat3 {
@@ -242,6 +247,8 @@ impl System {
         let arcmin = std::f64::consts::PI / (180.0 * 60.0);
         let rotation = Mat3::rot_x(mis.tilt_x_arcmin * arcmin)
             .then(Mat3::rot_y(mis.tilt_y_arcmin * arcmin));
+        let primary_rotation = Mat3::rot_x(mis.primary_tilt_x_arcmin * arcmin)
+            .then(Mat3::rot_y(mis.primary_tilt_y_arcmin * arcmin));
         let aperture = design.input.primary_diameter_mm / 2.0;
         let obstruction = design.secondary_diameter_mm / 2.0;
         System {
@@ -250,7 +257,7 @@ impl System {
                 conic: design.primary_conic,
                 clear_radius: aperture,
                 vertex: Vec3::default(),
-                rotation: Mat3::IDENTITY,
+                rotation: primary_rotation,
             },
             secondary: Mirror {
                 radius: -design.secondary_radius_mm,

@@ -228,3 +228,10 @@ You can switch to a Collimation view, adjust the misalignment and see the intra-
 - Show the readouts and warnings below the images.
 - Cache `StarResult` by its inputs so it is recomputed only when they change.
 - Check that `cargo build` and `cargo test` pass.
+
+### ✓ Step 5: Add primary tilt
+The primary can also be tilted about x and y (collimation screws on the primary cell), pivoting on its vertex. The camera and tube axis stay fixed.
+
+- Add `primary_tilt_x_arcmin` and `primary_tilt_y_arcmin` to `Misalignment` and rotate the primary's frame in `System::from_design`.
+- Add a "Primary" group with the two tilts to the Collimation controls.
+- Tests: primary tilt adds coma and a pointing shift, and flipping its sign mirrors the result.
