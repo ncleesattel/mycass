@@ -1,0 +1,528 @@
+//! The desktop window: inputs, prescription, and a scale layout.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FocalDriver};
+use crate::oslo;
+use crate::report;
+
+pub struct MyCass {
+    input: DesignInput,
+    status: String,
+    copied_at: Option<Instant>,
+}
+
+impl MyCass {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        Self {
+            input: DesignInput::default(),
+            status: String::new(),
+            copied_at: None,
+        }
+    }
+
+    fn input_panel(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
+        ui.heading("mycass");
+        ui.label("Cassegrain designer");
+        ui.add_space(8.0);
+
+        ui.label("Design");
+        egui::ComboBox::from_id_salt("design_kind")
+            .selected_text(self.input.kind.label())
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for kind in DesignKind::ALL {
+                    ui.selectable_value(&mut self.input.kind, kind, kind.label());
+                }
+            });
+
+        ui.add_space(8.0);
+        length_row(ui, "Primary diameter", &mut self.input.primary_diameter_mm);
+        if length_row(
+            ui,
+            "Primary focal length",
+            &mut self.input.primary_focal_length_mm,
+        ) {
+            optics::sync_driver(&mut self.input);
+        }
+
+        ui.add_space(8.0);
+        ui.label("Edit either one. The other follows.");
+        if ui
+            .radio_value(
+                &mut self.input.driver,
+                FocalDriver::SystemFocalLength,
+                "System focal length",
+            )
+            .changed()
+        {
+            optics::sync_driver(&mut self.input);
+        }
+        if length_row(ui, "", &mut self.input.system_focal_length_mm) {
+            self.input.driver = FocalDriver::SystemFocalLength;
+            optics::sync_driver(&mut self.input);
+        }
+        if ui
+            .radio_value(
+                &mut self.input.driver,
+                FocalDriver::Magnification,
+                "Secondary magnification",
+            )
+            .changed()
+        {
+            optics::sync_driver(&mut self.input);
+        }
+        if number_row(ui, "", &mut self.input.magnification, 0.01, 0.1, 80.0, "") {
+            self.input.driver = FocalDriver::Magnification;
+            optics::sync_driver(&mut self.input);
+        }
+
+        ui.add_space(8.0);
+        length_row(ui, "Back focal length", &mut self.input.back_focal_mm);
+        number_row(
+            ui,
+            "Full field",
+            &mut self.input.full_field_deg,
+            0.01,
+            0.0,
+            60.0,
+            " °",
+        );
+        if let Ok(design) = design {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Image diameter {:.2} mm",
+                    design.image_diameter_mm
+                ))
+                .weak(),
+            );
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(design.is_ok(), egui::Button::new("Copy report"))
+                .clicked()
+            {
+                if let Ok(design) = design {
+                    ui.ctx().copy_text(report::report(design));
+                    self.copied_at = Some(Instant::now());
+                    self.status = "Copied the report.".to_string();
+                }
+            }
+            if ui
+                .add_enabled(design.is_ok(), egui::Button::new("Save"))
+                .clicked()
+            {
+                self.save();
+            }
+            if ui.button("Open").clicked() {
+                self.open();
+            }
+        });
+        if ui
+            .add_enabled(design.is_ok(), egui::Button::new("Export OSLO lens"))
+            .clicked()
+        {
+            if let Ok(design) = design {
+                self.export_oslo(design);
+            }
+        }
+
+        if let Some(copied) = self.copied_at {
+            if copied.elapsed() < Duration::from_secs(2) {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        if !self.status.is_empty() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(&self.status).weak());
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.label(
+            egui::RichText::new(
+                "Lengths are millimetres. Back focus is measured from the primary vertex. \
+                 The field is the full angle on the sky. Sagitta is the true depth of the conic.",
+            )
+            .weak()
+            .small(),
+        );
+    }
+
+
+
+    fn result_panel(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
+        let diagram_height = 300.0;
+        let report_height = (ui.available_height() - diagram_height - 8.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(report_height)
+            .show(ui, |ui| match design {
+                Ok(design) => {
+                    ui.label(egui::RichText::new(report::report(design)).monospace());
+                }
+                Err(error) => {
+                    ui.label(
+                        egui::RichText::new(error.to_string())
+                            .color(ui.visuals().warn_fg_color)
+                            .size(16.0),
+                    );
+                }
+            });
+        ui.separator();
+        match design {
+            Ok(design) => draw_layout(ui, design),
+            Err(_) => {
+                ui.label("The layout appears once the inputs describe a real Cassegrain.");
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save design")
+            .set_file_name("cassegrain.json")
+            .add_filter("JSON", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        optics::sync_driver(&mut self.input);
+        match serde_json::to_string_pretty(&self.input) {
+            Ok(text) => match std::fs::write(&path, text + "\n") {
+                Ok(()) => self.status = format!("Saved {}", path.display()),
+                Err(error) => self.status = format!("Could not save: {error}"),
+            },
+            Err(error) => self.status = format!("Could not encode the design: {error}"),
+        }
+    }
+
+    fn open(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open design")
+            .add_filter("Designs", &["json", "len"])
+            .add_filter("JSON", &["json"])
+            .add_filter("OSLO lens", &["len"])
+            .pick_file()
+        else {
+            return;
+        };
+        let is_len = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("len"));
+        match std::fs::read(&path) {
+            Ok(bytes) => match if is_len {
+                oslo::parse_len(&oslo::decode(&bytes))
+            } else {
+                serde_json::from_slice::<DesignInput>(&bytes).map_err(|error| error.to_string())
+            } {
+                Ok(mut input) => {
+                    optics::sync_driver(&mut input);
+                    self.input = input;
+                    self.status = format!("Opened {}", path.display());
+                }
+                Err(error) => self.status = format!("Could not read the design: {error}"),
+            },
+            Err(error) => self.status = format!("Could not open the file: {error}"),
+        }
+    }
+
+    fn export_oslo(&mut self, design: &Design) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export OSLO lens")
+            .set_file_name("cassegrain.len")
+            .add_filter("OSLO lens", &["len"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, report::oslo_len(design)) {
+            Ok(()) => self.status = format!("Exported {}", path.display()),
+            Err(error) => self.status = format!("Could not export: {error}"),
+        }
+    }
+}
+
+impl eframe::App for MyCass {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let design = optics::compute(&self.input);
+        egui::Panel::left("inputs")
+            .default_size(300.0)
+            .min_size(260.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.input_panel(ui, &design);
+                });
+            });
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.result_panel(ui, &design);
+        });
+    }
+}
+
+fn length_row(ui: &mut egui::Ui, label: &str, value: &mut f64) -> bool {
+    number_row(ui, label, value, 1.0, -100_000.0, 100_000.0, " mm")
+}
+
+fn number_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f64,
+    speed: f64,
+    min: f64,
+    max: f64,
+    suffix: &str,
+) -> bool {
+    if !label.is_empty() {
+        ui.label(label);
+    }
+    ui.add(
+        egui::DragValue::new(value)
+            .speed(speed)
+            .range(min..=max)
+            .suffix(suffix)
+            .max_decimals(4),
+    )
+    .changed()
+}
+
+fn draw_layout(ui: &mut egui::Ui, design: &Design) {
+    ui.label(egui::RichText::new("Layout").strong());
+    let width = ui.available_width();
+    let (response, painter) =
+        ui.allocate_painter(egui::vec2(width, 250.0), egui::Sense::hover());
+    let rect = response.rect;
+
+    let diameter = design.input.primary_diameter_mm;
+    let radius = diameter / 2.0;
+    let secondary_radius = design.secondary_diameter_mm / 2.0;
+    let beam_radius = design.secondary_min_diameter_mm / 2.0;
+    let separation = design.mirror_separation_mm;
+    let back = design.input.back_focal_mm;
+
+    // Bow the mirrors enough to read which face is concave. Spacings and
+    // diameters stay to scale; the real sagitta would be a hairline here.
+    let primary_bow = radius * 0.18;
+    let secondary_bow = (secondary_radius * 0.55).min(separation * 0.12);
+
+    let y_limit = radius * 1.72;
+    let x_min = -separation - secondary_bow - separation * 0.06;
+    let x_max = back + separation * 0.08;
+    let plot = rect.shrink(10.0);
+    let scale = (plot.width() as f64 / (x_max - x_min))
+        .min(plot.height() as f64 / (2.0 * y_limit));
+    let x_mid = (x_min + x_max) / 2.0;
+    let to_screen = |x: f64, y: f64| -> egui::Pos2 {
+        egui::pos2(
+            plot.center().x + ((x - x_mid) * scale) as f32,
+            plot.center().y - (y * scale) as f32,
+        )
+    };
+
+    let faint = egui::Color32::from_rgb(130, 132, 138);
+    let mirror = egui::Color32::from_rgb(236, 232, 220);
+    let incoming = egui::Color32::from_rgb(126, 178, 214);
+    let reflected = egui::Color32::from_rgb(132, 196, 168);
+    let focused = egui::Color32::from_rgb(224, 176, 96);
+
+    dashed(
+        &painter,
+        to_screen(x_min, 0.0),
+        to_screen(x_max, 0.0),
+        faint,
+    );
+
+    let hole = (beam_radius * back / design.secondary_to_focus_mm * 1.8)
+        .max(radius * 0.06)
+        .min(radius * 0.45);
+    stroke_mirror(
+        &painter,
+        &to_screen,
+        0.0,
+        radius,
+        primary_bow,
+        hole,
+        radius,
+        mirror,
+    );
+    stroke_mirror(
+        &painter,
+        &to_screen,
+        -separation,
+        secondary_radius,
+        secondary_bow,
+        0.0,
+        secondary_radius,
+        mirror,
+    );
+
+    for sign in [-1.0, 1.0] {
+        let y_primary = sign * radius;
+        let y_secondary = sign * beam_radius;
+        let primary_point = (primary_x(0.0, radius, primary_bow, y_primary), y_primary);
+        let secondary_point = (
+            primary_x(-separation, secondary_radius, secondary_bow, y_secondary),
+            y_secondary,
+        );
+        let start = (x_min, y_primary);
+        ray(&painter, &to_screen, start, primary_point, incoming);
+        ray(&painter, &to_screen, primary_point, secondary_point, reflected);
+        ray(
+            &painter,
+            &to_screen,
+            secondary_point,
+            (back, 0.0),
+            focused,
+        );
+    }
+
+    let focus = to_screen(back, 0.0);
+    painter.circle_filled(focus, 3.5, focused);
+
+    let dim_y = -radius * 1.32;
+    dimension(
+        &painter,
+        &to_screen,
+        -separation,
+        0.0,
+        dim_y,
+        &format!("{:.1} mm", separation),
+        faint,
+    );
+    dimension(
+        &painter,
+        &to_screen,
+        0.0,
+        back,
+        dim_y,
+        &format!("{:.1} mm", back),
+        faint,
+    );
+
+    label(&painter, to_screen(-separation, secondary_radius), "secondary", -8.0);
+    label(&painter, to_screen(0.0, radius), "primary", -8.0);
+    label(&painter, focus, "focus", 12.0);
+
+    ui.label(
+        egui::RichText::new(
+            "Diameters and spacings are to scale. The mirror curves are bowed so the concave and convex faces read; the real sagitta is much smaller.",
+        )
+        .weak()
+        .small(),
+    );
+}
+
+fn primary_x(vertex: f64, half_diameter: f64, bow: f64, y: f64) -> f64 {
+    let t = y / half_diameter;
+    vertex - bow * t * t
+}
+
+fn stroke_mirror(
+    painter: &egui::Painter,
+    to_screen: &impl Fn(f64, f64) -> egui::Pos2,
+    vertex: f64,
+    half_diameter: f64,
+    bow: f64,
+    hole: f64,
+    edge: f64,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(2.4, color);
+    for sign in [-1.0_f64, 1.0] {
+        let y0 = sign * hole;
+        let y1 = sign * edge;
+        if (y1 - y0).abs() < 1e-6 {
+            continue;
+        }
+        let mut points = Vec::with_capacity(24);
+        for step in 0..24 {
+            let t = step as f64 / 23.0;
+            let y = y0 + (y1 - y0) * t;
+            points.push(to_screen(primary_x(vertex, half_diameter, bow, y), y));
+        }
+        painter.add(egui::Shape::line(points, stroke));
+    }
+}
+
+fn ray(
+    painter: &egui::Painter,
+    to_screen: &impl Fn(f64, f64) -> egui::Pos2,
+    from: (f64, f64),
+    to: (f64, f64),
+    color: egui::Color32,
+) {
+    painter.line_segment(
+        [to_screen(from.0, from.1), to_screen(to.0, to.1)],
+        egui::Stroke::new(1.3, color),
+    );
+}
+
+fn dashed(painter: &egui::Painter, from: egui::Pos2, to: egui::Pos2, color: egui::Color32) {
+    let delta = to - from;
+    let length = delta.length();
+    if length < 1.0 {
+        return;
+    }
+    let step = 8.0;
+    let direction = delta / length;
+    let mut start = 0.0;
+    while start < length {
+        let end = (start + step * 0.55).min(length);
+        painter.line_segment(
+            [from + direction * start, from + direction * end],
+            egui::Stroke::new(1.0, color),
+        );
+        start += step;
+    }
+}
+
+fn dimension(
+    painter: &egui::Painter,
+    to_screen: &impl Fn(f64, f64) -> egui::Pos2,
+    x0: f64,
+    x1: f64,
+    y: f64,
+    text: &str,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.0, color);
+    let left = to_screen(x0, y);
+    let right = to_screen(x1, y);
+    painter.line_segment([left, right], stroke);
+    let tick = 4.0;
+    painter.line_segment(
+        [left + egui::vec2(0.0, -tick), left + egui::vec2(0.0, tick)],
+        stroke,
+    );
+    painter.line_segment(
+        [right + egui::vec2(0.0, -tick), right + egui::vec2(0.0, tick)],
+        stroke,
+    );
+    painter.text(
+        egui::pos2((left.x + right.x) / 2.0, left.y + 12.0),
+        egui::Align2::CENTER_TOP,
+        text,
+        egui::FontId::proportional(12.0),
+        color,
+    );
+}
+
+fn label(painter: &egui::Painter, at: egui::Pos2, text: &str, dy: f32) {
+    painter.text(
+        at + egui::vec2(0.0, dy),
+        if dy < 0.0 {
+            egui::Align2::CENTER_BOTTOM
+        } else {
+            egui::Align2::LEFT_CENTER
+        },
+        text,
+        egui::FontId::proportional(13.0),
+        egui::Color32::from_rgb(220, 220, 216),
+    );
+}
