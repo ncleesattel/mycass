@@ -2,6 +2,8 @@ mod app;
 mod optics;
 mod oslo;
 mod report;
+mod star;
+mod trace;
 
 fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {

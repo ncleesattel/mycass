@@ -7,11 +7,29 @@ use eframe::egui;
 use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FocalDriver};
 use crate::oslo;
 use crate::report;
+use crate::star::{self, ImageModel, StarImage, StarResult, StarSettings};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Prescription,
+    Collimation,
+}
+
+/// The last star simulation and the inputs it was made from.
+struct StarCache {
+    input: DesignInput,
+    settings: StarSettings,
+    result: Result<StarResult, String>,
+    textures: Option<[egui::TextureHandle; 2]>,
+}
 
 pub struct MyCass {
     input: DesignInput,
     status: String,
     copied_at: Option<Instant>,
+    tab: Tab,
+    star: StarSettings,
+    star_cache: Option<StarCache>,
 }
 
 impl MyCass {
@@ -21,6 +39,9 @@ impl MyCass {
             input: DesignInput::default(),
             status: String::new(),
             copied_at: None,
+            tab: Tab::Prescription,
+            star: StarSettings::default(),
+            star_cache: None,
         }
     }
 
@@ -155,9 +176,160 @@ impl MyCass {
         );
     }
 
-
-
     fn result_panel(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Prescription, "Prescription");
+            ui.selectable_value(&mut self.tab, Tab::Collimation, "Collimation");
+        });
+        ui.separator();
+        match (self.tab, design) {
+            (Tab::Prescription, _) => self.prescription_panel(ui, design),
+            (Tab::Collimation, Ok(design)) => self.collimation_panel(ui, design),
+            (Tab::Collimation, Err(error)) => {
+                ui.label(
+                    egui::RichText::new(error.to_string())
+                        .color(ui.visuals().warn_fg_color)
+                        .size(16.0),
+                );
+            }
+        }
+    }
+
+    fn collimation_panel(&mut self, ui: &mut egui::Ui, design: &Design) {
+        let ctx = ui.ctx().clone();
+        self.refresh_star(&ctx, design);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("collimation_controls")
+                    .show(ui, |ui| self.collimation_controls(ui));
+            });
+            ui.separator();
+            ui.vertical(|ui| self.star_view(ui));
+        });
+    }
+
+    fn collimation_controls(&mut self, ui: &mut egui::Ui) {
+        let mis = &mut self.star.mis;
+        ui.label(egui::RichText::new("Secondary").strong());
+        number_row(ui, "Decenter x", &mut mis.decenter_x_mm, 0.005, -50.0, 50.0, " mm");
+        number_row(ui, "Decenter y", &mut mis.decenter_y_mm, 0.005, -50.0, 50.0, " mm");
+        number_row(ui, "Despace Δz", &mut mis.despace_mm, 0.005, -50.0, 50.0, " mm");
+        ui.label(egui::RichText::new("+ moves the secondary away from the primary.").weak().small());
+        number_row(ui, "Tilt about x", &mut mis.tilt_x_arcmin, 0.05, -120.0, 120.0, " arcmin");
+        number_row(ui, "Tilt about y", &mut mis.tilt_y_arcmin, 0.05, -120.0, 120.0, " arcmin");
+        ui.label(egui::RichText::new("Tilt pivots on the secondary vertex.").weak().small());
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Star test").strong());
+        number_row(ui, "Focuser travel ±δ", &mut self.star.defocus_mm, 0.02, 0.0, 50.0, " mm");
+        number_row(ui, "Star field x", &mut self.star.field_arcmin.0, 0.1, -600.0, 600.0, " arcmin");
+        number_row(ui, "Star field y", &mut self.star.field_arcmin.1, 0.1, -600.0, 600.0, " arcmin");
+        number_row(ui, "Wavelength", &mut self.star.wavelength_nm, 1.0, 350.0, 1100.0, " nm");
+
+        ui.add_space(8.0);
+        ui.radio_value(&mut self.star.model, ImageModel::Geometric, "Geometric (ray trace)");
+        ui.radio_value(&mut self.star.model, ImageModel::Diffraction, "Diffraction (FFT)");
+        ui.add_space(8.0);
+        if ui.button("Reset").clicked() {
+            self.star = StarSettings::default();
+        }
+    }
+
+    /// Re-run the simulation only when the design or the settings changed.
+    fn refresh_star(&mut self, ctx: &egui::Context, design: &Design) {
+        let fresh = self
+            .star_cache
+            .as_ref()
+            .is_some_and(|cache| cache.input == design.input && cache.settings == self.star);
+        if fresh {
+            return;
+        }
+        let result = star::simulate(design, &self.star);
+        let textures = result.as_ref().ok().map(|result| {
+            [
+                star_texture(ctx, "intra", &result.intra),
+                star_texture(ctx, "extra", &result.extra),
+            ]
+        });
+        self.star_cache = Some(StarCache {
+            input: design.input.clone(),
+            settings: self.star,
+            result,
+            textures,
+        });
+    }
+
+    fn star_view(&self, ui: &mut egui::Ui) {
+        let Some(cache) = &self.star_cache else {
+            return;
+        };
+        let warn = ui.visuals().warn_fg_color;
+        let (result, textures) = match (&cache.result, &cache.textures) {
+            (Ok(result), Some(textures)) => (result, textures),
+            (Err(error), _) => {
+                ui.label(egui::RichText::new(error).color(warn).size(16.0));
+                return;
+            }
+            _ => return,
+        };
+        let travel = cache.settings.defocus_mm.abs();
+        let side = ((ui.available_width() - 12.0) / 2.0)
+            .min(ui.available_height() - 170.0)
+            .clamp(140.0, 560.0);
+        ui.horizontal(|ui| {
+            draw_star(
+                ui,
+                &textures[0],
+                &result.intra,
+                side,
+                &format!("intra-focal  −{travel:.2} mm"),
+            );
+            draw_star(
+                ui,
+                &textures[1],
+                &result.extra,
+                side,
+                &format!("extra-focal  +{travel:.2} mm"),
+            );
+        });
+
+        ui.add_space(6.0);
+        if let Some(warning) = &result.warning {
+            ui.label(egui::RichText::new(warning).color(warn));
+        }
+        let lines = [
+            format!(
+                "{:<26} {:+.4} mm  (+ is away from the primary)",
+                "Best focus shift", result.focus_shift_mm
+            ),
+            format!(
+                "{:<26} {:.2} arcsec",
+                "Pointing shift", result.pointing_shift_arcsec
+            ),
+            format!(
+                "{:<26} x {:+.1} µm, y {:+.1} µm  (extra-focal)",
+                "Shadow offset in donut", result.shadow_offset_um.0, result.shadow_offset_um.1
+            ),
+            format!(
+                "{:<26} {:.2} µm",
+                "RMS spot at best focus", result.rms_spot_um
+            ),
+        ];
+        ui.label(egui::RichText::new(lines.join("\n")).monospace());
+        ui.label(
+            egui::RichText::new(
+                "Seen looking along the light toward the camera, +y up and +x right. \
+                 The star is re-pointed so it lands where the aligned telescope puts it; \
+                 the crosshair marks that spot on the sensor.",
+            )
+            .weak()
+            .small(),
+        );
+    }
+
+    fn prescription_panel(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
         let diagram_height = 300.0;
         let report_height = (ui.available_height() - diagram_height - 8.0).max(120.0);
         egui::ScrollArea::vertical()
@@ -290,6 +462,100 @@ fn number_row(
             .max_decimals(4),
     )
     .changed()
+}
+
+fn star_texture(ctx: &egui::Context, name: &str, image: &StarImage) -> egui::TextureHandle {
+    // A display gamma lifts the faint parts of the donut, like a stretched camera frame.
+    let gray: Vec<u8> = image
+        .intensity
+        .iter()
+        .map(|&v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8)
+        .collect();
+    ctx.load_texture(
+        name,
+        egui::ColorImage::from_gray([image.size, image.size], &gray),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+fn draw_star(
+    ui: &mut egui::Ui,
+    texture: &egui::TextureHandle,
+    image: &StarImage,
+    side: f32,
+    caption: &str,
+) {
+    let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
+    let rect = response.rect;
+    painter.image(
+        texture.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    let faint = egui::Color32::from_rgb(130, 132, 138);
+    let cross = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(224, 176, 96, 120));
+    let centre = rect.center();
+    painter.line_segment(
+        [egui::pos2(centre.x, rect.top()), egui::pos2(centre.x, rect.bottom())],
+        cross,
+    );
+    painter.line_segment(
+        [egui::pos2(rect.left(), centre.y), egui::pos2(rect.right(), centre.y)],
+        cross,
+    );
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, faint), egui::StrokeKind::Inside);
+
+    let text = egui::Color32::from_rgb(220, 220, 216);
+    painter.text(
+        rect.left_top() + egui::vec2(8.0, 6.0),
+        egui::Align2::LEFT_TOP,
+        caption,
+        egui::FontId::proportional(13.0),
+        text,
+    );
+
+    let frame_um = image.pixel_um * image.size as f64;
+    let bar_um = nice_length(frame_um / 4.0);
+    let bar_px = (bar_um / frame_um) as f32 * side;
+    let y = rect.bottom() - 12.0;
+    let x0 = rect.left() + 10.0;
+    let stroke = egui::Stroke::new(2.0, text);
+    painter.line_segment([egui::pos2(x0, y), egui::pos2(x0 + bar_px, y)], stroke);
+    for x in [x0, x0 + bar_px] {
+        painter.line_segment([egui::pos2(x, y - 4.0), egui::pos2(x, y + 4.0)], stroke);
+    }
+    let label = if bar_um >= 1.0 {
+        format!("{bar_um:.0} µm")
+    } else {
+        format!("{bar_um:.1} µm")
+    };
+    painter.text(
+        egui::pos2(x0 + bar_px / 2.0, y - 6.0),
+        egui::Align2::CENTER_BOTTOM,
+        label,
+        egui::FontId::proportional(12.0),
+        text,
+    );
+}
+
+/// 1, 2 or 5 times a power of ten, near `length`.
+fn nice_length(length: f64) -> f64 {
+    if !length.is_finite() || length <= 0.0 {
+        return 1.0;
+    }
+    let power = 10f64.powf(length.log10().floor());
+    let mantissa = length / power;
+    let step = if mantissa < 1.5 {
+        1.0
+    } else if mantissa < 3.5 {
+        2.0
+    } else if mantissa < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    step * power
 }
 
 fn draw_layout(ui: &mut egui::Ui, design: &Design) {
