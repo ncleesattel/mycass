@@ -166,6 +166,40 @@ Unit tests in `trace.rs` and `star.rs` run with `cargo test`. The ray tracer is 
 ### Test Changes
 - New tests in `src/trace.rs` and `src/star.rs`. Existing tests stay unchanged.
 
+# AppImage Packaging
+
+### Overview & Goals
+Package mycass as a single portable `mycass-x86_64.AppImage` you can copy to another Linux PC and run without installing Rust. It gets a proper icon and desktop entry, so it shows up correctly in the menu and taskbar.
+
+### Findings
+- `cargo-appimage` 2.4.0 is already installed in `~/.cargo/bin`. It needs `appimagetool` on the PATH, which is missing.
+- The release binary only links `libc`, `libm` and `libgcc_s`. eframe loads OpenGL, X11 and Wayland at runtime from the host, and rfd 0.18 talks to the desktop file-chooser portal over D-Bus, so no GTK is needed. No libraries need to be bundled (`auto_link` stays off).
+- FUSE 2 (`libfuse2t64`) is present, so AppImages run directly on this machine.
+- `main.rs` sets no app id or window icon, and the repo has no icon or `.desktop` file.
+
+### Key Decisions
+- **Use `cargo appimage`**, configured through `[package.metadata.appimage]` in `Cargo.toml`. It is already installed and handles the AppDir layout.
+- **Build on this machine.** The AppImage then requires glibc 2.39 or newer (Linux Mint 22 / Ubuntu 24.04 and later). Building for older distros, for example with `cargo-zigbuild` targeting glibc 2.31, is out of scope.
+- **Icon:** a 256×256 PNG of a defocused star donut with an off-centre shadow, generated once with Python/PIL and committed as `assets/mycass.png`. The same PNG is also embedded as the window icon.
+- **App id `mycass`**, used in the desktop entry (`StartupWMClass`) and in eframe (`with_app_id`), so Wayland and X11 docks match the window to its icon.
+
+### File Structure
+- `assets/mycass.png` (new): app icon.
+- `assets/mycass.desktop` (new): `Type=Application`, `Name=mycass`, `Comment=Cassegrain designer and collimation simulator`, `Exec=mycass`, `Icon=mycass`, `Categories=Science;Education;Astronomy;`, `StartupWMClass=mycass`.
+- `Cargo.toml` (modified):
+  - `[package.metadata.appimage]` with `icon = "assets/mycass.png"` and `desktop_entry = "assets/mycass.desktop"`.
+  - `[profile.release]` with `strip = true` and `lto = "thin"` for a smaller binary.
+- `src/main.rs` (modified): `.with_app_id("mycass")` and `.with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/mycass.png")))`.
+- Outside the repo: `appimagetool-x86_64.AppImage` downloaded from the AppImage GitHub releases to `~/.local/bin/appimagetool` and made executable.
+
+### Usage
+`cargo appimage` builds the release binary and writes `target/appimage/mycass.AppImage`. Re-run it after code changes.
+
+### Validation
+- `cargo build` and `cargo test --release` still pass.
+- `cargo appimage` succeeds. `file` reports an ELF AppImage, and `--appimage-extract` shows `mycass.desktop`, `mycass.png`, `AppRun` and `usr/bin/mycass`.
+- Launch the AppImage with a short timeout and confirm it starts without missing-library errors.
+
 # Delivery Steps
 
 ### ✓ Step 1: Build the misalignable two-mirror ray tracer (trace.rs)
@@ -235,3 +269,26 @@ The primary can also be tilted about x and y (collimation screws on the primary 
 - Add `primary_tilt_x_arcmin` and `primary_tilt_y_arcmin` to `Misalignment` and rotate the primary's frame in `System::from_design`.
 - Add a "Primary" group with the two tilts to the Collimation controls.
 - Tests: primary tilt adds coma and a pointing shift, and flipping its sign mirrors the result.
+
+### ✓ Step 6: Add app identity (icon, desktop entry, app id)
+The app has an icon, a desktop entry and a matching app id, both in the window and for packaging.
+
+- Generate `assets/mycass.png` (256×256 donut motif) with a one-off Python/PIL command.
+- Add `assets/mycass.desktop` with `Exec=mycass`, `Icon=mycass`, `Categories=Science;Education;Astronomy;` and `StartupWMClass=mycass`.
+- In `src/main.rs`, set `.with_app_id("mycass")` and the embedded window icon via `eframe::icon_data::from_png_bytes`.
+- Check that `cargo build` and `cargo test --release` pass.
+
+### ✓ Step 7: Configure and build the AppImage
+`target/appimage/mycass.AppImage` is built with `cargo appimage` and starts on this machine.
+
+- Download `appimagetool` (x86_64, from the AppImage GitHub releases) to `~/.local/bin/appimagetool` and make it executable.
+- Add `[package.metadata.appimage]` (icon and desktop entry) and `[profile.release]` (`strip = true`, `lto = "thin"`) to `Cargo.toml`.
+- Run `cargo appimage` and inspect the result with `file` and `--appimage-extract`.
+- Launch it briefly to confirm there are no missing libraries.
+- Report the glibc 2.39 minimum and the rebuild command.
+
+### ✓ Step 8: Restore the in-focus view and Spot diagram tab
+The best-focus middle view and the Spot diagram tab, lost when the Riccardi work was reverted, are back.
+
+- Replay the original edits to `src/star.rs`, `src/spot.rs`, `src/app.rs` and `src/main.rs` from the session history.
+- Check that `cargo build` and `cargo test --release` pass, then rebuild the AppImage.

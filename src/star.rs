@@ -66,6 +66,8 @@ pub struct StarImage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StarResult {
     pub intra: StarImage,
+    /// Best focus, on its own finer frame.
+    pub focus: StarImage,
     pub extra: StarImage,
     /// Best focus relative to the aligned telescope. Negative is toward the secondary.
     pub focus_shift_mm: f64,
@@ -129,18 +131,15 @@ pub fn simulate(design: &Design, settings: &StarSettings) -> Result<StarResult, 
     let wavelength_mm = settings.wavelength_nm * 1e-6;
     let floor = 4.0 * wavelength_mm * design.system_focal_ratio;
     let half = image_half_width(&rays, &[intra_z, extra_z], target).max(floor);
-    let (intra, extra, sampling_note) = match settings.model {
-        ImageModel::Geometric => (
-            bin(&rays, intra_z, target, half),
-            bin(&rays, extra_z, target, half),
-            None,
-        ),
+    let focus_half = image_half_width(&rays, &[focus.z], target).max(floor);
+    let planes = [(intra_z, half), (focus.z, focus_half), (extra_z, half)];
+    let ([intra, focus_image, extra], sampling_note) = match settings.model {
+        ImageModel::Geometric => (planes.map(|(z, half)| bin(&rays, z, target, half)), None),
         ImageModel::Diffraction => diffraction(
             &system,
             field,
             target,
-            [intra_z, extra_z],
-            half,
+            planes,
             wavelength_mm,
             design.system_focal_length_mm,
         ),
@@ -168,6 +167,7 @@ pub fn simulate(design: &Design, settings: &StarSettings) -> Result<StarResult, 
 
     Ok(StarResult {
         intra,
+        focus: focus_image,
         extra,
         focus_shift_mm: focus.z - reference_focus.z,
         pointing_shift_arcsec,
@@ -217,9 +217,17 @@ struct Focus {
     rms: f64,
 }
 
-/// The plane of smallest RMS spot. Each ray's position is linear in z, so the
-/// spot variance is a quadratic in z and its minimum is exact.
-fn best_focus(rays: &[Ray], z_ref: f64) -> Option<Focus> {
+/// The spot variance about its centroid as a quadratic in t = z − z_ref:
+/// `var_a + 2·cov·t + var_u·t²`. Each ray's position is linear in z.
+pub(crate) struct Spread {
+    /// Mean height (x, y) at z_ref and mean slope (x, y).
+    pub mean: [f64; 4],
+    pub var_a: f64,
+    pub cov: f64,
+    pub var_u: f64,
+}
+
+pub(crate) fn spread(rays: &[Ray], z_ref: f64) -> Option<Spread> {
     if rays.len() < 3 {
         return None;
     }
@@ -246,6 +254,22 @@ fn best_focus(rays: &[Ray], z_ref: f64) -> Option<Focus> {
         var_u += (d[2] * d[2] + d[3] * d[3]) / n;
         cov += (d[0] * d[2] + d[1] * d[3]) / n;
     }
+    Some(Spread {
+        mean,
+        var_a,
+        cov,
+        var_u,
+    })
+}
+
+/// The plane of smallest RMS spot, exact because the variance is quadratic in z.
+fn best_focus(rays: &[Ray], z_ref: f64) -> Option<Focus> {
+    let Spread {
+        mean,
+        var_a,
+        cov,
+        var_u,
+    } = spread(rays, z_ref)?;
     if var_u < 1e-18 {
         return None;
     }
@@ -311,19 +335,19 @@ fn bin(rays: &[Ray], z: f64, target: (f64, f64), half_mm: f64) -> StarImage {
     }
 }
 
-/// Intra- and extra-focal diffraction images on the same frame as the
-/// geometric ones, plus a note when the pupil grid had to be capped.
-fn diffraction(
+/// Diffraction images at each `(z, half width)` plane, on the same frames as
+/// the geometric ones, plus a note when the pupil grid had to be capped.
+fn diffraction<const N: usize>(
     system: &System,
     field: (f64, f64),
     target: (f64, f64),
-    planes: [f64; 2],
-    half_mm: f64,
+    planes: [(f64, f64); N],
     wavelength_mm: f64,
     focal_mm: f64,
-) -> (StarImage, StarImage, Option<String>) {
+) -> ([StarImage; N], Option<String>) {
     let radius = system.aperture_radius_mm;
-    let points = planes.map(|z| Vec3::new(target.0, target.1, z));
+    let points = planes.map(|(z, _)| Vec3::new(target.0, target.1, z));
+    let half_mm = planes.iter().map(|&(_, half)| half).fold(0.0, f64::max);
 
     // Keep the phase step between neighbouring samples well under π.
     let (probe_spacing, probe) = pupil_grid(system, field, PROBE_GRID);
@@ -356,11 +380,12 @@ fn diffraction(
 
     let (spacing, rays) = pupil_grid(system, field, n);
     let n_pad = (2 * n).next_power_of_two();
-    let [intra, extra] = points.map(|point| {
+    let images = planes.map(|(z, half)| {
+        let point = Vec3::new(target.0, target.1, z);
         let psf = psf(&rays, n, spacing, point, wavelength_mm, focal_mm, n_pad);
-        resample(&psf, half_mm)
+        resample(&psf, half)
     });
-    (intra, extra, note)
+    (images, note)
 }
 
 /// Exit rays on a regular pupil grid, row-major with y increasing by row.
@@ -837,6 +862,34 @@ mod tests {
         let actual = y / weight;
         assert!(expected.abs() > 1e-3, "rays moved only {expected} mm");
         assert!(((actual - expected) / expected).abs() < 0.1, "{actual} vs {expected} mm");
+    }
+
+    #[test]
+    fn focus_view_is_a_centred_point_on_a_finer_frame() {
+        let geometric = run(Misalignment::default(), 3.0);
+        let (cx, cy, radius) = moments(&geometric.focus);
+        assert!(cx.abs() < 1.0 && cy.abs() < 1.0, "{cx},{cy}");
+        assert!(radius < 3.0, "{radius} px");
+        assert!(
+            geometric.focus.pixel_um < 0.5 * geometric.intra.pixel_um,
+            "{} vs {}",
+            geometric.focus.pixel_um,
+            geometric.intra.pixel_um
+        );
+
+        let diffraction = diffraction_run(Misalignment::default(), 1.0);
+        let image = &diffraction.focus;
+        let n = image.size;
+        let peak = (0..n * n)
+            .max_by(|&a, &b| image.intensity[a].total_cmp(&image.intensity[b]))
+            .unwrap();
+        let (row, col) = ((peak / n) as f64, (peak % n) as f64);
+        let centre = n as f64 / 2.0 - 0.5;
+        assert!((row - centre).abs() <= 1.0 && (col - centre).abs() <= 1.0);
+        // The frame spans a few Airy rings, not just the core.
+        let design = classical();
+        let airy_um = 1.22 * 0.55 * design.system_focal_ratio;
+        assert!(image.pixel_um * n as f64 > 4.0 * airy_um);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=mycass
+Comment=Cassegrain designer and collimation simulator
+Exec=mycass
+Icon=mycass
+Categories=Science;Astronomy;
+StartupWMClass=mycass
+Terminal=false

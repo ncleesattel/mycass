@@ -7,12 +7,15 @@ use eframe::egui;
 use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FocalDriver};
 use crate::oslo;
 use crate::report;
+use crate::spot::{self, SensorFocus, SpotDiagram, SpotSettings};
 use crate::star::{self, ImageModel, StarImage, StarResult, StarSettings};
+use crate::trace::Misalignment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Prescription,
     Collimation,
+    Spots,
 }
 
 /// The last star simulation and the inputs it was made from.
@@ -20,7 +23,15 @@ struct StarCache {
     input: DesignInput,
     settings: StarSettings,
     result: Result<StarResult, String>,
-    textures: Option<[egui::TextureHandle; 2]>,
+    textures: Option<[egui::TextureHandle; 3]>,
+}
+
+/// The last spot diagram and the inputs it was made from.
+struct SpotCache {
+    input: DesignInput,
+    settings: SpotSettings,
+    mis: Misalignment,
+    result: Result<SpotDiagram, String>,
 }
 
 pub struct MyCass {
@@ -30,6 +41,8 @@ pub struct MyCass {
     tab: Tab,
     star: StarSettings,
     star_cache: Option<StarCache>,
+    spot: SpotSettings,
+    spot_cache: Option<SpotCache>,
 }
 
 impl MyCass {
@@ -42,6 +55,8 @@ impl MyCass {
             tab: Tab::Prescription,
             star: StarSettings::default(),
             star_cache: None,
+            spot: SpotSettings::default(),
+            spot_cache: None,
         }
     }
 
@@ -180,12 +195,14 @@ impl MyCass {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Prescription, "Prescription");
             ui.selectable_value(&mut self.tab, Tab::Collimation, "Collimation");
+            ui.selectable_value(&mut self.tab, Tab::Spots, "Spot diagram");
         });
         ui.separator();
         match (self.tab, design) {
             (Tab::Prescription, _) => self.prescription_panel(ui, design),
             (Tab::Collimation, Ok(design)) => self.collimation_panel(ui, design),
-            (Tab::Collimation, Err(error)) => {
+            (Tab::Spots, Ok(design)) => self.spot_panel(ui, design),
+            (Tab::Collimation | Tab::Spots, Err(error)) => {
                 ui.label(
                     egui::RichText::new(error.to_string())
                         .color(ui.visuals().warn_fg_color)
@@ -260,6 +277,7 @@ impl MyCass {
         let textures = result.as_ref().ok().map(|result| {
             [
                 star_texture(ctx, "intra", &result.intra),
+                star_texture(ctx, "focus", &result.focus),
                 star_texture(ctx, "extra", &result.extra),
             ]
         });
@@ -285,9 +303,9 @@ impl MyCass {
             _ => return,
         };
         let travel = cache.settings.defocus_mm.abs();
-        let side = ((ui.available_width() - 12.0) / 2.0)
+        let side = ((ui.available_width() - 20.0) / 3.0)
             .min(ui.available_height() - 170.0)
-            .clamp(140.0, 560.0);
+            .clamp(120.0, 480.0);
         ui.horizontal(|ui| {
             draw_star(
                 ui,
@@ -296,9 +314,10 @@ impl MyCass {
                 side,
                 &format!("intra-focal  −{travel:.2} mm"),
             );
+            draw_star(ui, &textures[1], &result.focus, side, "best focus");
             draw_star(
                 ui,
-                &textures[1],
+                &textures[2],
                 &result.extra,
                 side,
                 &format!("extra-focal  +{travel:.2} mm"),
@@ -332,7 +351,101 @@ impl MyCass {
             egui::RichText::new(
                 "Seen looking along the light toward the camera, +y up and +x right. \
                  The star is re-pointed so it lands where the aligned telescope puts it; \
-                 the crosshair marks that spot on the sensor.",
+                 the crosshair marks that spot on the sensor. The best-focus view has its \
+                 own, finer scale.",
+            )
+            .weak()
+            .small(),
+        );
+    }
+
+    fn spot_panel(&mut self, ui: &mut egui::Ui, design: &Design) {
+        self.refresh_spots(design);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(220.0);
+                self.spot_controls(ui);
+            });
+            ui.separator();
+            ui.vertical(|ui| self.spot_view(ui));
+        });
+    }
+
+    fn spot_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Sensor").strong());
+        ui.radio_value(&mut self.spot.focus, SensorFocus::Centre, "Focus on the centre star");
+        ui.radio_value(&mut self.spot.focus, SensorFocus::Field, "Best focus over the field");
+        number_row(ui, "Focus offset", &mut self.spot.focus_offset_mm, 0.005, -20.0, 20.0, " mm");
+        ui.label(
+            egui::RichText::new("From the chosen best focus. + moves away from the primary.")
+                .weak()
+                .small(),
+        );
+        number_row(ui, "Wavelength", &mut self.spot.wavelength_nm, 1.0, 350.0, 1100.0, " nm");
+        ui.label(egui::RichText::new("Only sets the size of the Airy disk.").weak().small());
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.spot.apply_misalignment, "Apply collimation errors");
+        ui.label(
+            egui::RichText::new("Uses the decenter, despace and tilts from the Collimation tab.")
+                .weak()
+                .small(),
+        );
+        ui.add_space(8.0);
+        if ui.button("Reset").clicked() {
+            self.spot = SpotSettings::default();
+        }
+    }
+
+    fn refresh_spots(&mut self, design: &Design) {
+        let fresh = self.spot_cache.as_ref().is_some_and(|cache| {
+            cache.input == design.input && cache.settings == self.spot && cache.mis == self.star.mis
+        });
+        if fresh {
+            return;
+        }
+        self.spot_cache = Some(SpotCache {
+            input: design.input.clone(),
+            settings: self.spot,
+            mis: self.star.mis,
+            result: spot::simulate(design, &self.star.mis, &self.spot),
+        });
+    }
+
+    fn spot_view(&self, ui: &mut egui::Ui) {
+        let Some(cache) = &self.spot_cache else {
+            return;
+        };
+        let warn = ui.visuals().warn_fg_color;
+        let diagram = match &cache.result {
+            Ok(diagram) => diagram,
+            Err(error) => {
+                ui.label(egui::RichText::new(error).color(warn).size(16.0));
+                return;
+            }
+        };
+        let cells = if diagram.spots.len() > 1 { 3.0 } else { 1.0 };
+        let side = ((ui.available_width() - 4.0) / cells)
+            .min((ui.available_height() - 130.0) / cells)
+            .clamp(110.0, 420.0);
+        draw_spots(ui, diagram, side, cells as i32);
+
+        ui.add_space(6.0);
+        if let Some(warning) = &diagram.warning {
+            ui.label(egui::RichText::new(warning).color(warn));
+        }
+        let lines = [
+            format!(
+                "{:<26} {:+.4} mm  (+ is away from the primary)",
+                "Sensor from back focus", diagram.sensor_shift_mm
+            ),
+            format!("{:<26} {:.2} µm", "Airy disk radius", diagram.airy_radius_um),
+        ];
+        ui.label(egui::RichText::new(lines.join("\n")).monospace());
+        ui.label(
+            egui::RichText::new(
+                "Stars at the centre, edges and corners of the field circle on one flat sensor, \
+                 arranged as they land on it (+y up, +x right). Each spot is centred on its \
+                 centroid; all share the scale bar. The circle is the Airy disk.",
             )
             .weak()
             .small(),
@@ -543,6 +656,79 @@ fn draw_star(
     painter.text(
         egui::pos2(x0 + bar_px / 2.0, y - 6.0),
         egui::Align2::CENTER_BOTTOM,
+        label,
+        egui::FontId::proportional(12.0),
+        text,
+    );
+}
+
+fn draw_spots(ui: &mut egui::Ui, diagram: &SpotDiagram, side: f32, cells: i32) {
+    let (response, painter) = ui.allocate_painter(
+        egui::vec2(side * cells as f32, side * cells as f32),
+        egui::Sense::hover(),
+    );
+    let rect = response.rect;
+    let faint = egui::Color32::from_rgb(130, 132, 138);
+    let text = egui::Color32::from_rgb(220, 220, 216);
+    let dot = egui::Color32::from_rgb(224, 176, 96);
+    let airy = egui::Stroke::new(1.0, egui::Color32::from_rgb(126, 178, 214));
+
+    let reach = diagram
+        .spots
+        .iter()
+        .map(|s| s.geo_um)
+        .fold(diagram.airy_radius_um * 1.5, f64::max);
+    // Leave room for the captions above and below each spot.
+    let um_to_px = (side as f64 * 0.34) / reach;
+    let offset = (cells - 1) / 2;
+
+    for spot in &diagram.spots {
+        let (column, row) = spot.cell;
+        let min = rect.left_top()
+            + egui::vec2((column + offset) as f32 * side, (row + offset) as f32 * side);
+        let cell = egui::Rect::from_min_size(min, egui::vec2(side, side));
+        painter.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, faint), egui::StrokeKind::Inside);
+        let centre = cell.center();
+        painter.circle_stroke(centre, (diagram.airy_radius_um * um_to_px) as f32, airy);
+        for &(x, y) in &spot.points_um {
+            let at = centre + egui::vec2(x * um_to_px as f32, -y * um_to_px as f32);
+            painter.circle_filled(at, 1.1, dot);
+        }
+        painter.text(
+            cell.left_top() + egui::vec2(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            format!("{:+.1}′, {:+.1}′", spot.field_arcmin.0, spot.field_arcmin.1),
+            egui::FontId::proportional(12.0),
+            text,
+        );
+        painter.text(
+            cell.left_bottom() + egui::vec2(6.0, -4.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("RMS {:.2} µm  GEO {:.2} µm", spot.rms_um, spot.geo_um),
+            egui::FontId::proportional(12.0),
+            text,
+        );
+    }
+
+    let bar_um = nice_length(reach);
+    let bar_px = (bar_um * um_to_px) as f32;
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(rect.width(), 22.0), egui::Sense::hover());
+    let painter = ui.painter_at(bar);
+    let y = bar.center().y;
+    let x0 = bar.left() + 10.0;
+    let stroke = egui::Stroke::new(2.0, text);
+    painter.line_segment([egui::pos2(x0, y), egui::pos2(x0 + bar_px, y)], stroke);
+    for x in [x0, x0 + bar_px] {
+        painter.line_segment([egui::pos2(x, y - 4.0), egui::pos2(x, y + 4.0)], stroke);
+    }
+    let label = if bar_um >= 1.0 {
+        format!("{bar_um:.0} µm")
+    } else {
+        format!("{bar_um:.1} µm")
+    };
+    painter.text(
+        egui::pos2(x0 + bar_px + 8.0, y),
+        egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(12.0),
         text,
