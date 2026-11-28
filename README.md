@@ -173,6 +173,10 @@ cargo test --release
 - The simulations don't model spider vanes, seeing, tube currents, mirror figure errors or camera tilt.
 - The design report uses third-order theory. The images and spot diagrams come from real ray traces.
 
+## License
+
+mycass is released under the [MIT License](LICENSE).
+
 ## Acknowledgements
 
 mycass is a new implementation of the published two-mirror formulas. The report follows the quantities in Heiner Otterstedt's myCassegrain, which draws on Texereau, Remaklus and Tomas Maruska.
