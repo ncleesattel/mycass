@@ -9,6 +9,8 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
+use crate::flattener::Flattener;
+use crate::lens::LensGroup;
 use crate::optics::Design;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -237,7 +239,10 @@ pub struct System {
     primary: Mirror,
     secondary: Mirror,
     entrance_z: f64,
+    /// Refracting group behind the secondary, with the wavelength it is traced at.
+    lenses: Option<(LensGroup, f64)>,
     pub aperture_radius_mm: f64,
+    /// Paraxial focus of the aligned telescope, behind the lens group if any.
     pub nominal_focus_z_mm: f64,
 }
 
@@ -271,14 +276,29 @@ impl System {
                 rotation,
             },
             entrance_z: -2.0 * separation - mis.despace_mm.abs() - aperture - 10.0,
+            lenses: None,
             aperture_radius_mm: aperture,
             nominal_focus_z_mm: design.input.back_focal_mm,
         }
     }
 
-    /// A ray through the entrance pupil point (`pupil_x`, `pupil_y`) on the
-    /// primary vertex plane, from a star at `field` radians, after the secondary.
-    pub fn trace_to_exit(&self, pupil_x: f64, pupil_y: f64, field: (f64, f64)) -> Option<Ray> {
+    /// Put `lenses` in the converging beam behind the secondary. The lenses
+    /// stay on the tube axis however the mirrors are misaligned.
+    pub fn with_lenses(mut self, lenses: LensGroup, wavelength_nm: f64) -> System {
+        if let Some((z, _)) = lenses.paraxial_image(self.nominal_focus_z_mm, wavelength_nm) {
+            self.nominal_focus_z_mm = z;
+        }
+        self.lenses = (!lenses.surfaces.is_empty()).then_some((lenses, wavelength_nm));
+        self
+    }
+
+    pub fn with_flattener(self, flattener: &Flattener, wavelength_nm: f64) -> System {
+        self.with_lenses(flattener.lens_group(), wavelength_nm)
+    }
+
+    /// The incoming ray through the entrance pupil point, reflected by the
+    /// primary, or `None` if the secondary shades it or it misses the primary.
+    fn trace_to_primary(&self, pupil_x: f64, pupil_y: f64, field: (f64, f64)) -> Option<Ray> {
         let dir = Vec3::new(field.0.tan(), field.1.tan(), 1.0).normalized();
         let pupil = Vec3::new(pupil_x, pupil_y, 0.0);
         let centre = Vec3::new(0.0, 0.0, self.entrance_z);
@@ -291,9 +311,26 @@ impl System {
         if self.secondary.blocks(&ray) {
             return None;
         }
-        let ray = self.primary.reflect(&ray)?;
+        self.primary.reflect(&ray)
+    }
+
+    /// Whether the primary reflects this ray, so losing it later is vignetting.
+    pub fn reaches_primary(&self, pupil_x: f64, pupil_y: f64, field: (f64, f64)) -> bool {
+        self.trace_to_primary(pupil_x, pupil_y, field).is_some()
+    }
+
+    /// A ray through the entrance pupil point (`pupil_x`, `pupil_y`) on the
+    /// primary vertex plane, from a star at `field` radians, after the secondary.
+    pub fn trace_to_exit(&self, pupil_x: f64, pupil_y: f64, field: (f64, f64)) -> Option<Ray> {
+        let ray = self.trace_to_primary(pupil_x, pupil_y, field)?;
         let ray = self.secondary.reflect(&ray)?;
-        (ray.dir.z > 0.0).then_some(ray)
+        if ray.dir.z <= 0.0 {
+            return None;
+        }
+        match &self.lenses {
+            Some((lenses, wavelength_nm)) => lenses.trace(ray, *wavelength_nm),
+            None => Some(ray),
+        }
     }
 
     /// The same ray ending on the image plane at `image_z`.
@@ -462,5 +499,29 @@ mod tests {
         let b = tilted.trace(-60.0, 0.0, (0.0, 0.0), z).unwrap();
         let centre = (a.origin.x + b.origin.x) / 2.0;
         assert!(centre.abs() > 0.1, "image moved only {centre} mm");
+    }
+
+    #[test]
+    fn glass_plate_behind_the_secondary_moves_focus_back() {
+        use crate::glass::Glass;
+        use crate::lens::Surface;
+        let design = rc10();
+        let t = 6.0;
+        let plate = |z_mm, glass_after| Surface {
+            z_mm,
+            curvature: 0.0,
+            clear_radius_mm: 30.0,
+            glass_after,
+        };
+        let lenses = LensGroup {
+            surfaces: vec![plate(200.0, Some(Glass::NBk7)), plate(200.0 + t, None)],
+        };
+        let system = System::from_design(&design, &Misalignment::default()).with_lenses(lenses, 550.0);
+        let n = Glass::NBk7.index(550.0);
+        let expected = design.input.back_focal_mm + t * (1.0 - 1.0 / n);
+        assert!((system.nominal_focus_z_mm - expected).abs() < 1e-9);
+        let z = axis_crossing(&system, 0.7 * system.aperture_radius_mm);
+        assert!((z - expected).abs() < 0.01, "focus at {z}, expected {expected}");
+        assert!(system.trace_to_exit(0.7 * system.aperture_radius_mm, 0.0, (0.0, 0.0)).unwrap().origin.z > 200.0);
     }
 }

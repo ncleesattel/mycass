@@ -214,7 +214,7 @@ DLRS 3\r\n";
                 ..DesignInput::default()
             })
             .unwrap();
-            let input = parse_len(&oslo_len(&original)).unwrap();
+            let input = parse_len(&oslo_len(&original, None)).unwrap();
             assert_eq!(input.kind, kind);
             close(input.primary_diameter_mm, 200.0, 1e-9);
             close(input.primary_focal_length_mm, 800.0, 1e-9);

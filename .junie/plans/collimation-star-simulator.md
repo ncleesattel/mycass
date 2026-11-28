@@ -200,6 +200,131 @@ Package mycass as a single portable `mycass-x86_64.AppImage` you can copy to ano
 - `cargo appimage` succeeds. `file` reports an ELF AppImage, and `--appimage-extract` shows `mycass.desktop`, `mycass.png`, `AppRun` and `usr/bin/mycass`.
 - Launch the AppImage with a short timeout and confirm it starts without missing-library errors.
 
+# Flattener
+
+### Overview & Goals
+Add an automatically optimised **TSRCFlat3-like field flattener** (two air-spaced lenses, about 1.0×) to the optical path. It makes a **full-frame sensor** (36×24 mm, 21.6 mm half-diagonal) flat on the current design. The prescription is an assumption, because TS publishes no lens data, and the app labels it that way. When it's on, the Spot diagram, Collimation and best-focus views all include it, and it can be exported to `.len`.
+
+### Scope
+**In scope**
+- Spherical refracting surfaces and Snell's law in the tracer.
+- A Sellmeier catalogue of 8 common glasses.
+- An optimiser that runs on a button press and searches all glass pairs.
+- A full-frame field option for the Spot diagram.
+- A control for the spacing to the sensor (±5 mm), to show how sensitive the correction is to back focus.
+- `.len` export that includes the lenses.
+
+**Out of scope**
+- The real TSRCFlat3 prescription.
+- Importing `.len` files that contain lenses.
+- Reducers (0.75×), filters, sensor cover glass, aspheric lenses.
+- Saving the flattener in JSON. It must be re-optimised after loading a design.
+
+### Functional Requirements
+- **Optimise flattener** (Prescription tab):
+  - Starts the optimiser on a background thread. The UI stays responsive, a spinner shows, and the target is under about 10 s in release.
+  - The result shows: both glasses, the radii, thicknesses and gap, the distance from the last surface to the sensor, the magnification, and RMS spot size at centre, 0.7 and corner, with and without the flattener.
+- **Flattener on/off** checkbox, shared by all tabs. It is disabled until an optimisation exists, and the result is discarded when the telescope inputs change.
+- **Spot diagram:**
+  - A **Field** choice: design field (current behaviour) or full-frame sensor, where the corner star is 21.6 mm off axis on the sensor.
+  - With the flattener on and full frame selected, the corner spots shrink a lot compared with flattener off.
+- **Rays the secondary can't catch:** the RC10's secondary is sized for a 0.75° field, so the full-frame corners lose some light. The existing vignetting warning reports this.
+
+### Key Decisions
+- **Lens group inside `System`** (`src/trace.rs`): `trace_to_exit` refracts through the lens group after the secondary. `spot.rs` and `star.rs` keep treating the returned ray as a straight line to the sensor, so `spread`, `at_z` and the OPD work unchanged. `path_mm` adds n·length inside the glass.
+- **New modules:**
+  - `src/glass.rs`: the Sellmeier catalogue.
+  - `src/lens.rs`: spherical surfaces, refraction and `LensGroup`.
+  - `src/flattener.rs`: the prescription model and the optimiser.
+- **Optimiser:** damped least squares (Levenberg–Marquardt) with a finite-difference Jacobian.
+  - **Residuals:**
+    - transverse ray errors on a flat sensor, at fields 0, 0.5, 0.7 and 1.0 of the full-frame half-diagonal
+    - at the F, d and C lines (486, 588, 656 nm), all measured against one shared focus plane
+    - a penalty that holds the magnification at 1.00 ± 0.02
+  - **Variables:**
+    - 4 radii
+    - 2 centre thicknesses (3–12 mm)
+    - the air gap (≥ 0.5 mm)
+    - the group position
+  - **Bounds:** edge thickness ≥ 1.5 mm, clear radius 26 mm (fits the 3″ body), last-surface-to-sensor distance held near 80 mm. That assumes about 9.5 mm from the M69 thread to the rear lens; the readout reports it.
+  - **Starting point:** thin-lens Petzval solution, φ·(1/n₊ − 1/n₋) = −Σ(Petzval of the mirrors), with ±φ and both lens orders tried.
+  - **Glass search:** every ordered pair from the 8 glasses is optimised with few rays, then the best 3 are polished with the full ray set. The run is deterministic.
+- **Glasses** (Schott Sellmeier coefficients): N-BK7, N-K5, N-BAK2, N-SK16, N-LAK9, N-F2, N-SF2, N-SF6.
+- **Wavelength:** each tab's wavelength drives refraction. The optimiser is polychromatic, the views are monochromatic at the chosen λ.
+
+### Data Models / Contracts
+```rust
+// glass.rs
+pub enum Glass { NBk7, NK5, NBak2, NSk16, NLak9, NF2, NSf2, NSf6 }
+impl Glass { pub const ALL: [Glass; 8]; pub fn name(self) -> &'static str; pub fn index(self, wavelength_nm: f64) -> f64; }
+
+// lens.rs
+pub struct Surface { pub z_mm: f64, pub curvature: f64, pub clear_radius_mm: f64, pub glass_after: Option<Glass> }
+pub struct LensGroup { pub surfaces: Vec<Surface> }
+impl LensGroup { pub fn trace(&self, ray: Ray, wavelength_nm: f64) -> Option<Ray>; }
+
+// flattener.rs
+#[derive(Clone, Copy, PartialEq)]
+pub struct Flattener { pub glasses: [Glass; 2], pub radii_mm: [f64; 4], pub thickness_mm: [f64; 2],
+    pub gap_mm: f64, pub first_vertex_z_mm: f64, pub back_focus_mm: f64, pub spacing_offset_mm: f64 }
+pub struct FlattenerReport { pub flattener: Flattener, pub magnification: f64,
+    pub rms_um_before: [f64; 3], pub rms_um_after: [f64; 3] }
+pub fn optimise(design: &Design, half_diagonal_mm: f64) -> Result<FlattenerReport, String>;
+impl Flattener { pub fn lens_group(&self) -> LensGroup; }
+
+// trace.rs
+impl System { pub fn with_flattener(self, f: &Flattener, wavelength_nm: f64) -> System; }
+// nominal_focus_z_mm becomes the paraxial focus behind the lens group.
+
+// spot.rs / star.rs
+pub enum FieldExtent { Design, FullFrame }   // new SpotSettings.field
+pub fn simulate(design, mis, settings, flattener: Option<&Flattener>) -> ...
+```
+
+### File Structure
+- `src/glass.rs`, `src/lens.rs`, `src/flattener.rs` (new). Registered in `src/main.rs`.
+- `src/trace.rs`: optional lens group in `System`, `with_flattener`.
+- `src/spot.rs`, `src/star.rs`: flattener parameter; `FieldExtent` in spot settings.
+- `src/app.rs`: Flattener section, background optimise thread (`std::thread` + `mpsc`), shared on/off toggle, cache keys including the flattener.
+- `src/report.rs`: `oslo_len` gains optional lens surfaces (glass names, `.len` `GLA` entries).
+
+### Architecture Diagram
+```mermaid
+graph LR
+A[app.rs] -->|button| F[flattener.rs optimise]
+F --> T[trace.rs System]
+T --> L[lens.rs LensGroup]
+L --> G[glass.rs]
+A --> SP[spot.rs]
+A --> ST[star.rs]
+SP --> T
+ST --> T
+A --> R[report.rs .len]
+```
+
+### Risks
+- **Local minima and glass search time:** 56 pairs × 2 starts. Coarse rays (about 60 per field and colour) during the search, and the full set only for the top 3.
+- **Total internal reflection or a ray missing a surface:** the ray is dropped; the optimiser gives a large residual.
+- **Corners vignetted at the secondary:** that is the real behaviour of the design's secondary size, so it is reported, not hidden.
+- **Not the real TSRCFlat3:** labelled as an assumption. The real prescription would replace it if one becomes available.
+
+### Validation
+- **Glass:** N-BK7 n_d = 1.5168 ± 1e-4, and N-SF6 n_d ≈ 1.8052.
+- **Lens tracing:**
+  - A flat glass plate shifts focus by t·(1 − 1/n) within 1 µm.
+  - A single thin lens matches its paraxial focus.
+  - With no flattener, all existing tests give unchanged results.
+- **Optimiser on RC10, full frame:**
+  - magnification within 1.00 ± 0.02
+  - all bounds respected
+  - corner RMS reduced to under 50% of the flattener-off value at the same sensor focus
+  - centre RMS still inside the Airy disk
+  - deterministic result
+- **Integration:**
+  - the spot diagram with the flattener and full frame shows the improvement
+  - the collimation donuts with the flattener stay concentric when aligned
+  - `.len` export contains 6 surfaces with glass names
+
 # Delivery Steps
 
 ### ✓ Step 1: Build the misalignable two-mirror ray tracer (trace.rs)
@@ -292,3 +417,70 @@ The best-focus middle view and the Spot diagram tab, lost when the Riccardi work
 
 - Replay the original edits to `src/star.rs`, `src/spot.rs`, `src/app.rs` and `src/main.rs` from the session history.
 - Check that `cargo build` and `cargo test --release` pass, then rebuild the AppImage.
+
+### ✓ Step 9: Add glass catalogue and refracting lens surfaces to the tracer
+`System` can carry an optional lens group after the secondary, and rays refract through it with wavelength-dependent indices.
+
+- Add `src/glass.rs` with 8 Schott glasses and their Sellmeier `index(λ)`.
+- Add `src/lens.rs`:
+  - `Surface` and `LensGroup`
+  - sphere intersection
+  - vector Snell's law with total internal reflection handling
+  - clear-aperture clipping
+  - n·length added to `path_mm`
+- Extend `System` in `src/trace.rs`:
+  - an optional `LensGroup` and wavelength, traced in `trace_to_exit`
+  - `nominal_focus_z_mm` updated to the paraxial focus behind the lens group
+- Register the modules in `main.rs`.
+- Tests:
+  - catalogue indices
+  - plate focus shift t·(1 − 1/n)
+  - thin-lens focus
+  - existing tests unchanged without a lens group
+
+### ✓ Step 10: Implement the flattener model and automatic optimiser
+`flattener::optimise` returns a full-frame flattener prescription for the current design, with before/after RMS figures.
+
+- Add `src/flattener.rs`:
+  - `Flattener` and `FlattenerReport`
+  - conversion to a `LensGroup`
+  - thin-lens Petzval starting point
+- Residuals:
+  - polychromatic (F, d, C) transverse ray errors at 4 full-frame field points on one flat sensor
+  - a magnification penalty
+  - a penalty for the last-surface-to-sensor distance
+  - bound penalties: thickness, edge thickness, gap, clear radius
+- Damped least squares with a finite-difference Jacobian.
+- Glass search: coarse optimisation for every ordered pair, then the best 3 polished with the full ray set.
+- Tests on RC10:
+  - magnification within tolerance
+  - bounds respected
+  - corner RMS under 50% of the flattener-off value
+  - centre RMS inside the Airy disk
+  - deterministic
+
+### ✓ Step 11: Route the flattener through the spot diagram and collimation views
+The Spot diagram, Collimation and best-focus images include the flattener when one is given, and the spot diagram can cover a full-frame sensor.
+
+- Add a `flattener: Option<&Flattener>` parameter to `spot::simulate` and `star::simulate`. Each builds its `System` via `with_flattener`, using the tab's wavelength.
+- Add `FieldExtent { Design, FullFrame }` to `SpotSettings`. Full-frame field points come from the 21.6 mm half-diagonal (18 × 12 mm for the edge cells), converted to angles with the system focal length.
+- Keep the vignetting warning for light that misses the secondary.
+- Tests:
+  - full-frame spots are smaller with the flattener than without
+  - aligned donuts with the flattener stay concentric and equal in size
+  - the full-frame grid matches the sensor orientation
+
+### ✓ Step 12: Add flattener controls to the GUI and to .len export
+You can optimise the flattener, see its prescription, switch it on for every tab and export it to `.len`.
+
+- Prescription tab, Flattener section:
+  - **Optimise flattener** button running on a `std::thread` with an `mpsc` result and a spinner
+  - prescription table
+  - before/after RMS readouts
+  - a "TSRCFlat3-like, assumed design" note
+  - spacing offset control (±5 mm)
+- A shared **Flattener on** checkbox in `MyCass`, disabled without a result. The result is cleared when the telescope inputs change.
+- **Field** choice (design or full frame) on the Spot diagram tab.
+- The flattener is part of the `StarCache` and `SpotCache` keys.
+- `report::oslo_len`: append the lens surfaces with `GLA` names when the flattener is on.
+- Check that `cargo build` and `cargo test --release` pass, then rebuild the AppImage with `cargo appimage`.

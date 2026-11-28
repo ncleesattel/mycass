@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use crate::flattener::{self, Flattener};
 use crate::optics::Design;
 
 pub fn report(design: &Design) -> String {
@@ -243,12 +244,41 @@ fn row(out: &mut String, label: &str, value: String) {
     let _ = writeln!(out, "{label:<32} {value}");
 }
 
+/// The flattener's four surfaces after the dummy at the primary vertex, the
+/// thickness that dummy gets, and the number of the image surface.
+fn oslo_lenses(design: &Design, flattener: Option<&Flattener>) -> (String, f64, usize) {
+    let Some(f) = flattener else {
+        return (String::new(), design.input.back_focal_mm, 5);
+    };
+    let z = f.vertices_z_mm();
+    let glass = [Some(f.glasses[0]), None, Some(f.glasses[1]), None];
+    let sensor = f.back_focus_mm + f.spacing_offset_mm;
+    let thickness = [z[1] - z[0], z[2] - z[1], z[3] - z[2], sensor];
+    let mut text = String::new();
+    for k in 0..4 {
+        let radius = if f.radii_mm[k].is_finite() { f.radii_mm[k] } else { 0.0 };
+        let medium = match glass[k] {
+            Some(g) => format!("GLA SCHOTT {}", g.name()),
+            None => "AIR".to_string(),
+        };
+        text.push_str(&format!(
+            "NXT // SRF {}\n{medium}\nRD {radius:.4}\nTH {:.4}\nAP {:.4}\n",
+            5 + k,
+            thickness[k],
+            flattener::CLEAR_RADIUS_MM,
+        ));
+    }
+    (text, z[0], 9)
+}
+
 /// OSLO `.len` text in the surface order used for a Cassegrain.
 ///
 /// Lengths are millimetres. `ANG` is the semi-field in degrees. Radii are
 /// negative, which is OSLO's sign for these concave-toward-the-sky mirrors
-/// with the beam coming back on itself.
-pub fn oslo_len(design: &Design) -> String {
+/// with the beam coming back on itself. A flattener adds its four surfaces
+/// with Schott glass names between the primary vertex plane and the image.
+pub fn oslo_len(design: &Design, flattener: Option<&Flattener>) -> String {
+    let (lenses, dummy_thickness, image) = oslo_lenses(design, flattener);
     let name = format!(
         "{:.1}mm {}",
         design.input.primary_diameter_mm,
@@ -261,7 +291,7 @@ pub fn oslo_len(design: &Design) -> String {
         "\
 // OSLO lens file written by mycass
 // Lengths are millimetres. ANG is the semi-field in degrees.
-LEN NEW \"{name}\" {efl:.4} 5
+LEN NEW \"{name}\" {efl:.4} {image}
 EBR {beam:.4}
 ANG {ang:.4}
 DES \"mycass\"
@@ -299,11 +329,11 @@ NXT // SRF 4
 AIR
 TH {back:.4}
 PY 0.0
-NXT // SRF 5
+{lenses}NXT // SRF {image}
 AIR
 WV 0.58756 0.48613 0.65627
 WW 1.0 1.0 1.0
-END 5
+END {image}
 DLRS 3
 ",
         efl = design.system_focal_length_mm,
@@ -315,7 +345,7 @@ DLRS 3
         primary_conic = design.primary_conic,
         secondary_radius = -design.secondary_radius_mm,
         secondary_conic = design.secondary_conic,
-        back = design.input.back_focal_mm,
+        back = dummy_thickness,
     )
 }
 
@@ -337,7 +367,7 @@ mod tests {
         assert!(text.contains("105.0 mm eyepiece"));
         assert!(text.contains("toward the sky"));
 
-        let len = oslo_len(&design);
+        let len = oslo_len(&design, None);
         assert!(len.contains("LEN NEW \"200.0mm Classical Cassegrain\" 3000.0000 5"));
         assert!(len.contains("EBR 100.0000"));
         assert!(len.contains("ANG 0.3000"));
@@ -349,5 +379,30 @@ mod tests {
         assert!(len.contains("TH -589.4737"));
         assert!(len.contains("TH 200.0000"));
         assert!(len.contains("AY2 A 29.4023"));
+        assert!(len.contains("END 5") && !len.contains("GLA"));
+    }
+
+    #[test]
+    fn oslo_export_appends_the_flattener_lenses() {
+        use crate::glass::Glass;
+        let design = compute(&DesignInput::default()).unwrap();
+        let f = Flattener {
+            glasses: [Glass::NSk16, Glass::NK5],
+            radii_mm: [-766.0, -94.5, -80.2, f64::INFINITY],
+            thickness_mm: [7.0, 3.0],
+            gap_mm: 5.0,
+            first_vertex_z_mm: 100.0,
+            back_focus_mm: 80.0,
+            spacing_offset_mm: 1.0,
+        };
+        let len = oslo_len(&design, Some(&f));
+        for k in 0..=9 {
+            assert!(len.contains(&format!("// SRF {k}\n")), "SRF {k} missing");
+        }
+        assert!(len.contains("GLA SCHOTT N-SK16") && len.contains("GLA SCHOTT N-K5"));
+        assert!(len.contains("TH 99.0000"));
+        assert!(len.contains("RD -94.5000") && len.contains("RD 0.0000"));
+        assert!(len.contains("TH 81.0000"));
+        assert!(len.contains("END 9") && len.contains("3000.0000 9"));
     }
 }

@@ -1,4 +1,7 @@
 mod app;
+mod flattener;
+mod glass;
+mod lens;
 mod optics;
 mod oslo;
 mod report;

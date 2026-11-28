@@ -8,6 +8,7 @@
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
+use crate::flattener::Flattener;
 use crate::optics::Design;
 use crate::trace::{Misalignment, Ray, System, Vec3};
 
@@ -79,7 +80,11 @@ pub struct StarResult {
     pub warning: Option<String>,
 }
 
-pub fn simulate(design: &Design, settings: &StarSettings) -> Result<StarResult, String> {
+pub fn simulate(
+    design: &Design,
+    settings: &StarSettings,
+    flattener: Option<&Flattener>,
+) -> Result<StarResult, String> {
     if !settings.defocus_mm.is_finite() {
         return Err("The focuser travel must be a number.".to_string());
     }
@@ -92,7 +97,14 @@ pub fn simulate(design: &Design, settings: &StarSettings) -> Result<StarResult, 
         settings.field_arcmin.1 * arcmin,
     );
 
-    let aligned = System::from_design(design, &Misalignment::default());
+    let build = |mis: &Misalignment| {
+        let system = System::from_design(design, mis);
+        match flattener {
+            Some(f) => system.with_flattener(f, settings.wavelength_nm),
+            None => system,
+        }
+    };
+    let aligned = build(&Misalignment::default());
     let z_ref = aligned.nominal_focus_z_mm;
     let coarse = pupil_samples(aligned.aperture_radius_mm, COARSE_GRID, 2);
     let reference = trace_beam(&aligned, &coarse, field0);
@@ -105,7 +117,7 @@ pub fn simulate(design: &Design, settings: &StarSettings) -> Result<StarResult, 
         .filter(|scale| scale.abs() > 1e-6)
         .ok_or("Could not measure the plate scale.")?;
 
-    let system = System::from_design(design, &settings.mis);
+    let system = build(&settings.mis);
     let pupil = pupil_samples(system.aperture_radius_mm, GRID, 1);
     let first = trace_beam(&system, &pupil, field0);
     if first.is_empty() {
@@ -600,6 +612,7 @@ mod tests {
                 defocus_mm,
                 ..StarSettings::default()
             },
+            None,
         )
         .unwrap()
     }
@@ -745,6 +758,7 @@ mod tests {
                 },
                 ..StarSettings::default()
             },
+            None,
         );
         assert!(result.is_err());
         let partial = run(
@@ -766,6 +780,7 @@ mod tests {
                 model: ImageModel::Diffraction,
                 ..StarSettings::default()
             },
+            None,
         )
         .unwrap()
     }
@@ -890,6 +905,37 @@ mod tests {
         let design = classical();
         let airy_um = 1.22 * 0.55 * design.system_focal_ratio;
         assert!(image.pixel_um * n as f64 > 4.0 * airy_um);
+    }
+
+    #[test]
+    fn aligned_donuts_with_the_flattener_stay_concentric_and_equal() {
+        use crate::flattener::{optimise, FULL_FRAME_HALF_DIAGONAL_MM};
+        use crate::optics::{DesignKind, FocalDriver};
+        let design = compute(&DesignInput {
+            kind: DesignKind::RitcheyChretien,
+            primary_diameter_mm: 250.0,
+            primary_focal_length_mm: 750.0,
+            system_focal_length_mm: 2000.0,
+            magnification: 2000.0 / 750.0,
+            driver: FocalDriver::SystemFocalLength,
+            back_focal_mm: 300.0,
+            full_field_deg: 0.75,
+        })
+        .unwrap();
+        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap().flattener;
+        let settings = StarSettings {
+            defocus_mm: 1.0,
+            ..StarSettings::default()
+        };
+        let result = simulate(&design, &settings, Some(&flattener)).unwrap();
+        assert!(result.warning.is_none(), "{:?}", result.warning);
+        assert!(result.focus_shift_mm.abs() < 1e-4 && result.pointing_shift_arcsec < 0.01);
+        let (ix, iy, ir) = moments(&result.intra);
+        let (ex, ey, er) = moments(&result.extra);
+        for offset in [ix, iy, ex, ey] {
+            assert!(offset.abs() < 0.5, "centroid off by {offset} px");
+        }
+        assert!(((ir - er) / er).abs() < 0.03, "radii {ir} and {er}");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! or at the plane that gives the smallest RMS spot averaged over the field,
 //! plus a chosen offset.
 
+use crate::flattener::Flattener;
 use crate::optics::Design;
 use crate::star::spread;
 use crate::trace::{Misalignment, Ray, System};
@@ -19,9 +20,18 @@ pub enum SensorFocus {
     Field,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldExtent {
+    /// The field circle the secondary was sized for.
+    Design,
+    /// The centre, edges and corners of a 36 × 24 mm sensor.
+    FullFrame,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpotSettings {
     pub focus: SensorFocus,
+    pub field: FieldExtent,
     /// Sensor position relative to the chosen best focus. + is away from the primary.
     pub focus_offset_mm: f64,
     pub wavelength_nm: f64,
@@ -33,6 +43,7 @@ impl Default for SpotSettings {
     fn default() -> Self {
         Self {
             focus: SensorFocus::Centre,
+            field: FieldExtent::Design,
             focus_offset_mm: 0.0,
             wavelength_nm: 550.0,
             apply_misalignment: false,
@@ -68,6 +79,7 @@ pub fn simulate(
     design: &Design,
     mis: &Misalignment,
     settings: &SpotSettings,
+    flattener: Option<&Flattener>,
 ) -> Result<SpotDiagram, String> {
     if !settings.focus_offset_mm.is_finite() {
         return Err("The focus offset must be a number.".to_string());
@@ -81,18 +93,34 @@ pub fn simulate(
         Misalignment::default()
     };
     let system = System::from_design(design, &mis);
+    let system = match flattener {
+        Some(f) => system.with_flattener(f, settings.wavelength_nm),
+        None => system,
+    };
     let z_ref = system.nominal_focus_z_mm;
     let pupil = hexapolar(system.aperture_radius_mm);
     let arcmin = std::f64::consts::PI / (180.0 * 60.0);
 
     let mut beams = Vec::new();
     let mut lost = Vec::new();
-    for field in field_points(design.input.full_field_deg) {
+    let mut worst_loss: f64 = 0.0;
+    let fields = match settings.field {
+        FieldExtent::Design => field_points(design.input.full_field_deg),
+        FieldExtent::FullFrame => full_frame_points(design.system_focal_length_mm),
+    };
+    for field in fields {
         let angle = (field.0 * arcmin, field.1 * arcmin);
         let rays: Vec<Ray> = pupil
             .iter()
             .filter_map(|&(x, y)| system.trace_to_exit(x, y, angle))
             .collect();
+        // Light the primary collects but the secondary or a lens then loses.
+        let collected = pupil
+            .iter()
+            .filter(|&&(x, y)| system.reaches_primary(x, y, angle))
+            .count()
+            .max(1);
+        worst_loss = worst_loss.max(1.0 - rays.len() as f64 / collected as f64);
         match spread(&rays, z_ref) {
             Some(spread) => beams.push((field, rays, spread)),
             None => lost.push(field),
@@ -133,13 +161,20 @@ pub fn simulate(
         spot.cell = (column, row);
     }
 
-    let warning = (!lost.is_empty()).then(|| {
-        format!(
+    let warning = if !lost.is_empty() {
+        Some(format!(
             "{} of {} field points miss the secondary entirely.",
             lost.len(),
             lost.len() + beams.len()
-        )
-    });
+        ))
+    } else {
+        (worst_loss > 0.02).then(|| {
+            format!(
+                "Up to {:.0}% of a star's light misses the secondary or the flattener's clear aperture.",
+                worst_loss * 100.0
+            )
+        })
+    };
     Ok(SpotDiagram {
         spots,
         sensor_shift_mm: z - z_ref,
@@ -163,6 +198,18 @@ fn field_points(full_field_deg: f64) -> Vec<(f64, f64)> {
                 1.0
             };
             points.push((i as f64 * half * scale, j as f64 * half * scale));
+        }
+    }
+    points
+}
+
+/// The centre, edge midpoints and corners of a 36 × 24 mm sensor, as sky angles in arcmin.
+fn full_frame_points(focal_mm: f64) -> Vec<(f64, f64)> {
+    let to_arcmin = |mm: f64| (mm / focal_mm).atan() * 180.0 * 60.0 / std::f64::consts::PI;
+    let mut points = Vec::with_capacity(9);
+    for j in [1, 0, -1] {
+        for i in [-1, 0, 1] {
+            points.push((to_arcmin(18.0 * i as f64), to_arcmin(12.0 * j as f64)));
         }
     }
     points
@@ -251,6 +298,14 @@ mod tests {
         .unwrap()
     }
 
+    fn simulate(
+        design: &Design,
+        mis: &Misalignment,
+        settings: &SpotSettings,
+    ) -> Result<SpotDiagram, String> {
+        super::simulate(design, mis, settings, None)
+    }
+
     fn at(diagram: &SpotDiagram, cell: (i32, i32)) -> &FieldSpot {
         diagram.spots.iter().find(|s| s.cell == cell).unwrap()
     }
@@ -259,7 +314,7 @@ mod tests {
     fn aligned_rc_has_nine_symmetric_spots() {
         let diagram = simulate(&rc10(), &Misalignment::default(), &SpotSettings::default()).unwrap();
         assert_eq!(diagram.spots.len(), 9);
-        assert!(diagram.warning.is_none());
+        assert!(diagram.warning.is_none(), "{:?}", diagram.warning);
         let centre = at(&diagram, (0, 0));
         assert!(centre.rms_um < diagram.airy_radius_um, "{}", centre.rms_um);
         let edges = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(|c| at(&diagram, c).rms_um);
@@ -343,6 +398,37 @@ mod tests {
         .unwrap();
         assert!((blurred.sensor_shift_mm - sharp.sensor_shift_mm - 0.5).abs() < 1e-9);
         assert!(at(&blurred, (0, 0)).rms_um > 10.0 * at(&sharp, (0, 0)).rms_um.max(0.5));
+    }
+
+    #[test]
+    fn flattener_shrinks_the_full_frame_spots() {
+        use crate::flattener::{optimise, FULL_FRAME_HALF_DIAGONAL_MM};
+        let design = rc10();
+        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap().flattener;
+        let settings = SpotSettings {
+            field: FieldExtent::FullFrame,
+            focus: SensorFocus::Field,
+            ..SpotSettings::default()
+        };
+        let bare = simulate(&design, &Misalignment::default(), &settings).unwrap();
+        let flat =
+            super::simulate(&design, &Misalignment::default(), &settings, Some(&flattener)).unwrap();
+        assert_eq!(flat.spots.len(), 9);
+        // The RC10 secondary is sized for 0.75°, so the full-frame corners lose light.
+        assert!(bare.warning.as_deref().is_some_and(|w| w.contains("misses the secondary")));
+        for cell in [(1, 1), (-1, -1), (1, 0), (0, 1)] {
+            let (before, after) = (at(&bare, cell).rms_um, at(&flat, cell).rms_um);
+            assert!(after < 0.5 * before, "{cell:?}: {before} -> {after}");
+        }
+        // Corners land near (±18, ±12) mm on the sensor, edges on the axes.
+        for spot in &flat.spots {
+            let (column, row) = spot.cell;
+            let (x, y) = spot.centroid_mm;
+            assert!(column == 0 && x.abs() < 0.1 || (x.abs() - 18.0).abs() < 0.5, "{x}");
+            assert!(row == 0 && y.abs() < 0.1 || (y.abs() - 12.0).abs() < 0.5, "{y}");
+            assert!(column == 0 || x.signum() as i32 == column);
+            assert!(row == 0 || y.signum() as i32 == -row);
+        }
     }
 
     #[test]
