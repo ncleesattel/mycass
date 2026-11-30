@@ -738,7 +738,10 @@ fn number_row(
             .speed(speed)
             .range(min..=max)
             .suffix(suffix)
-            .max_decimals(4),
+            .max_decimals(4)
+            // Commit typed numbers on Enter, so a partial entry such as the
+            // "2" of "2000" never reaches the linked magnification field.
+            .update_while_editing(false),
     )
     .changed()
 }

@@ -18,6 +18,12 @@ mycass is a native desktop program written in Rust with [egui](https://github.co
 
 It runs offline. All lengths are in millimetres.
 
+<p align="center">
+  <img src="docs/screenshots/collimation.png" width="880" alt="Collimation tab: intra-focal, best-focus and extra-focal star images of a 250 mm f/8 Ritchey-Chrétien with a 4 arcmin secondary tilt">
+</p>
+
+*All screenshots show a 250 mm f/8 Ritchey-Chrétien (750 mm primary focal length, 300 mm back focus), similar to a GSO RC10.*
+
 ## Features
 
 ### Prescription
@@ -38,6 +44,8 @@ It runs offline. All lengths are in millimetres.
   - light grasp, and the Sparrow, Rayleigh and Dawes limits
 - A to-scale side view of the light path, including the flattener lenses when one is active.
 
+<img src="docs/screenshots/prescription.png" width="880" alt="Prescription tab with the report and the layout, including the flattener in front of the sensor">
+
 ### Collimation simulator
 - Misalign the optics the way real collimation adjustments do:
   - secondary decenter x / y (spider vanes)
@@ -49,11 +57,17 @@ It runs offline. All lengths are in millimetres.
 - Readouts: focus shift, pointing shift, how far the secondary's shadow is off-centre in the donut, and RMS spot size. Warnings appear when light misses the secondary.
 - An off-axis star position shows the field astigmatism of an RC.
 
+The screenshot at the top shows the geometric view with the secondary tilted 4′ about x and the focuser moved ±1 mm. The secondary's shadow sits off-centre in both donuts, and the best-focus star has a coma flare. The same error in Diffraction mode at ±0.6 mm:
+
+<img src="docs/screenshots/collimation-diffraction.png" width="880" alt="Collimation tab in Diffraction mode with the same 4 arcmin secondary tilt">
+
 ### Spot diagram
 - Nine stars at the centre, edges and corners, either across the design field circle or a full-frame 36 × 24 mm sensor.
 - RMS and GEO radius for each spot, drawn against the Airy disk.
 - Focus on the centre star or on the best average over the field, plus a focus offset.
 - Optionally applies the collimation errors from the Collimation tab.
+
+<img src="docs/screenshots/spots-design.png" width="880" alt="Spot diagram over the design field circle, showing the astigmatism of the Ritchey-Chrétien">
 
 ### Field flattener (TSRCFlat3-like)
 - One click optimises a 1.0× two-lens, air-spaced flattener for the current design. It searches every pair from a catalogue of 8 Schott glasses using damped least squares over F, d and C light.
@@ -62,6 +76,12 @@ It runs offline. All lengths are in millimetres.
 - A shared **Flattener on** switch makes every view trace through the lenses. A ±5 mm spacing offset shows how sensitive the correction is to back focus.
 
 > The real TSRCFlat3 prescription is not published. The flattener in mycass is a plausible design of the same kind, not a copy of the commercial product.
+
+The full-frame sensor without and with the optimised flattener. The corner stars shrink from 36 µm to 2.5 µm RMS. Note the different scale bars (50 µm and 10 µm):
+
+| Without flattener | With flattener |
+|---|---|
+| <img src="docs/screenshots/spots-fullframe.png" alt="Full-frame spot diagram without the flattener"> | <img src="docs/screenshots/spots-flattener.png" alt="Full-frame spot diagram with the flattener"> |
 
 ### Files
 - **Save / Open**: the design inputs as JSON.
@@ -112,13 +132,7 @@ The result is written to `target/appimage/mycass.AppImage`.
 
 ## Usage
 
-```sh
-mycass                # opens on a 200 mm f/4 classical Cassegrain
-mycass design.json    # open a saved design
-mycass design.len     # open an OSLO lens file
-```
-
-You can also drop a file onto the window.
+mycass opens on a 200 mm f/4 classical Cassegrain. Use **Open** to load a saved `.json` design or an OSLO `.len` file.
 
 A typical collimation session:
 
