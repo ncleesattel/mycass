@@ -133,7 +133,10 @@ impl std::fmt::Display for DesignError {
                 "The secondary needed for this field is {secondary_mm:.1} mm across, which is larger than the {primary_mm:.1} mm primary."
             ),
             DesignError::Figure => {
-                write!(f, "This diameter does not meet the conic as a real surface.")
+                write!(
+                    f,
+                    "This diameter does not meet the conic as a real surface."
+                )
             }
         }
     }
@@ -306,8 +309,8 @@ pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
         });
     }
 
-    let primary_sagitta = sagitta(primary_radius, primary_conic, diameter / 2.0)
-        .ok_or(DesignError::Figure)?;
+    let primary_sagitta =
+        sagitta(primary_radius, primary_conic, diameter / 2.0).ok_or(DesignError::Figure)?;
     let secondary_sagitta = sagitta(secondary_radius, secondary_conic, secondary_diameter / 2.0)
         .ok_or(DesignError::Figure)?;
 
@@ -322,8 +325,7 @@ pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
     // Tangential coma length of a paraboloid is 3 θ / (16 N²). The coefficient
     // scales that length: 0.5 is the classical value.
     let coma_blur = (coma / 0.5) * 3.0 * semi_rad / (16.0 * focal_ratio * focal_ratio) * arcsec;
-    let astigmatism_blur =
-        astigmatism.abs() * semi_rad * semi_rad / (2.0 * focal_ratio) * arcsec;
+    let astigmatism_blur = astigmatism.abs() * semi_rad * semi_rad / (2.0 * focal_ratio) * arcsec;
 
     let min_magnification = diameter / 7.0;
     let max_magnification = diameter / 0.5;
@@ -612,7 +614,11 @@ mod tests {
             ..DesignInput::default()
         })
         .unwrap();
-        close(by_power.system_focal_length_mm, by_length.system_focal_length_mm, 1e-9);
+        close(
+            by_power.system_focal_length_mm,
+            by_length.system_focal_length_mm,
+            1e-9,
+        );
         close(by_power.secondary_conic, by_length.secondary_conic, 1e-12);
         close(
             by_power.mirror_separation_mm,
@@ -625,10 +631,7 @@ mod tests {
     fn rejects_impossible_geometry() {
         let mut input = DesignInput::default();
         input.system_focal_length_mm = 700.0;
-        assert!(matches!(
-            compute(&input),
-            Err(DesignError::Magnification)
-        ));
+        assert!(matches!(compute(&input), Err(DesignError::Magnification)));
 
         input = DesignInput::default();
         input.back_focal_mm = 4000.0;

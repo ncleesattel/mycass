@@ -1,4 +1,6 @@
 mod app;
+mod cell;
+mod figure;
 mod flattener;
 mod glass;
 mod lens;

@@ -99,11 +99,19 @@ impl Flattener {
 }
 
 fn curvature(radius: f64) -> f64 {
-    if radius.is_finite() { 1.0 / radius } else { 0.0 }
+    if radius.is_finite() {
+        1.0 / radius
+    } else {
+        0.0
+    }
 }
 
 fn radius(curvature: f64) -> f64 {
-    if curvature.abs() < 1e-12 { f64::INFINITY } else { 1.0 / curvature }
+    if curvature.abs() < 1e-12 {
+        f64::INFINITY
+    } else {
+        1.0 / curvature
+    }
 }
 
 /// Surface depth at the clear radius, `NaN` if the sphere is too small.
@@ -130,7 +138,10 @@ fn to_flattener(glasses: [Glass; 2], x: &Vars, back_focus_mm: f64) -> Flattener 
 
 fn project(x: &mut Vars) {
     for c in &mut x[..4] {
-        *c = c.clamp(-MAX_CURVATURE * CURVATURE_SCALE, MAX_CURVATURE * CURVATURE_SCALE);
+        *c = c.clamp(
+            -MAX_CURVATURE * CURVATURE_SCALE,
+            MAX_CURVATURE * CURVATURE_SCALE,
+        );
     }
     for t in &mut x[4..6] {
         *t = t.clamp(MIN_THICKNESS_MM, MAX_THICKNESS_MM);
@@ -139,13 +150,19 @@ fn project(x: &mut Vars) {
 }
 
 /// Rays leaving the aligned secondary, for each field point.
-fn field_beams(design: &Design, half_diagonal_mm: f64, rings: usize, spokes: usize) -> Vec<Vec<Ray>> {
+fn field_beams(
+    design: &Design,
+    half_diagonal_mm: f64,
+    rings: usize,
+    spokes: usize,
+) -> Vec<Vec<Ray>> {
     let system = System::from_design(design, &Misalignment::default());
     let radius = system.aperture_radius_mm;
     let inner = design.linear_obstruction.clamp(0.0, 0.95);
     let mut pupil = Vec::new();
     for k in 0..rings {
-        let r = radius * (inner * inner + (1.0 - inner * inner) * (k as f64 + 0.5) / rings as f64).sqrt();
+        let r = radius
+            * (inner * inner + (1.0 - inner * inner) * (k as f64 + 0.5) / rings as f64).sqrt();
         for j in 0..spokes {
             // The beams are symmetric about x = 0, so half the pupil is enough.
             let a = std::f64::consts::PI * ((j as f64 + 0.5) / spokes as f64 - 0.5);
@@ -254,8 +271,16 @@ impl Problem<'_> {
         residuals.push(weight * (magnification - 1.0) / 0.005);
         let flattener = to_flattener(self.glasses, x, t);
         let edges = flattener.edge_thickness_mm();
-        for (edge, minimum) in [(edges[0], MIN_EDGE_MM), (edges[1], MIN_EDGE_MM), (flattener.edge_gap_mm(), MIN_GAP_MM)] {
-            let short = if edge.is_finite() { (minimum - edge).max(0.0) } else { 10.0 };
+        for (edge, minimum) in [
+            (edges[0], MIN_EDGE_MM),
+            (edges[1], MIN_EDGE_MM),
+            (flattener.edge_gap_mm(), MIN_GAP_MM),
+        ] {
+            let short = if edge.is_finite() {
+                (minimum - edge).max(0.0)
+            } else {
+                10.0
+            };
             residuals.push(weight * 100.0 * short);
         }
         Evaluation {
@@ -369,7 +394,11 @@ fn starting_point(design: &Design, glasses: [Glass; 2], sign: f64) -> Vars {
         let c = (powers[k] / (2.0 * (n[k] - 1.0))).clamp(-MAX_CURVATURE, MAX_CURVATURE);
         x[2 * k] = c * CURVATURE_SCALE;
         x[2 * k + 1] = -c * CURVATURE_SCALE;
-        x[4 + k] = if powers[k] > 0.0 { MIN_EDGE_MM + 2.0 * sag(c) + 1.0 } else { 4.0 };
+        x[4 + k] = if powers[k] > 0.0 {
+            MIN_EDGE_MM + 2.0 * sag(c) + 1.0
+        } else {
+            4.0
+        };
     }
     let flattener = to_flattener(glasses, &x, 0.0);
     x[6] = (MIN_GAP_MM + 1.0 + flattener.gap_mm - flattener.edge_gap_mm()).max(1.0);
@@ -380,7 +409,9 @@ fn starting_point(design: &Design, glasses: [Glass; 2], sign: f64) -> Vars {
 
 /// Map `f` over `items` on all cores, keeping the input order.
 fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len().max(1));
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(items.len().max(1));
     let chunk = items.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = items
@@ -428,8 +459,15 @@ pub fn optimise(design: &Design, half_diagonal_mm: f64) -> Result<FlattenerRepor
         };
         problem.minimise(starting_point(design, glasses, sign), 40)
     });
-    let mut ranked: Vec<usize> = (0..starts.len()).filter(|&i| coarse_results[i].1.is_finite()).collect();
-    ranked.sort_by(|&a, &b| coarse_results[a].1.total_cmp(&coarse_results[b].1).then(a.cmp(&b)));
+    let mut ranked: Vec<usize> = (0..starts.len())
+        .filter(|&i| coarse_results[i].1.is_finite())
+        .collect();
+    ranked.sort_by(|&a, &b| {
+        coarse_results[a]
+            .1
+            .total_cmp(&coarse_results[b].1)
+            .then(a.cmp(&b))
+    });
     ranked.truncate(3);
     if ranked.is_empty() {
         return Err("The flattener optimisation did not converge.".to_string());
@@ -464,7 +502,11 @@ pub fn optimise(design: &Design, half_diagonal_mm: f64) -> Result<FlattenerRepor
 
 /// Polychromatic RMS spot radius at the centre, 0.7 and corner of the field,
 /// on the one flat sensor plane that is best over the field.
-pub fn field_rms(design: &Design, flattener: Option<&Flattener>, half_diagonal_mm: f64) -> [f64; 3] {
+pub fn field_rms(
+    design: &Design,
+    flattener: Option<&Flattener>,
+    half_diagonal_mm: f64,
+) -> [f64; 3] {
     let systems: Vec<System> = WAVELENGTHS_NM
         .iter()
         .map(|&wavelength| {
@@ -509,9 +551,12 @@ pub fn field_rms(design: &Design, flattener: Option<&Flattener>, half_diagonal_m
         .fold((0.0, 0.0), |(c, u), s| (c + s.cov, u + s.var_u));
     let t = if var_u > 1e-18 { -cov / var_u } else { 0.0 };
     let rms = |k: usize| {
-        spreads[k]
-            .as_ref()
-            .map_or(f64::NAN, |s| (s.var_a + 2.0 * s.cov * t + s.var_u * t * t).max(0.0).sqrt() * 1e3)
+        spreads[k].as_ref().map_or(f64::NAN, |s| {
+            (s.var_a + 2.0 * s.cov * t + s.var_u * t * t)
+                .max(0.0)
+                .sqrt()
+                * 1e3
+        })
     };
     [rms(0), rms(2), rms(3)]
 }
@@ -519,7 +564,7 @@ pub fn field_rms(design: &Design, flattener: Option<&Flattener>, half_diagonal_m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optics::{compute, DesignInput, DesignKind, FocalDriver};
+    use crate::optics::{DesignInput, DesignKind, FocalDriver, compute};
 
     fn rc10() -> Design {
         compute(&DesignInput {
@@ -563,7 +608,11 @@ mod tests {
         let report = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap();
         eprintln!("optimised in {:?}: {report:#?}", started.elapsed());
         let f = report.flattener;
-        assert!((report.magnification - 1.0).abs() < 0.02, "{}", report.magnification);
+        assert!(
+            (report.magnification - 1.0).abs() < 0.02,
+            "{}",
+            report.magnification
+        );
         for t in f.thickness_mm {
             assert!((MIN_THICKNESS_MM..=MAX_THICKNESS_MM).contains(&t), "{t}");
         }
@@ -572,7 +621,11 @@ mod tests {
             assert!(edge >= MIN_EDGE_MM - 0.01, "edge {edge}");
         }
         assert!(f.edge_gap_mm() >= MIN_GAP_MM - 0.01);
-        assert!((f.back_focus_mm - TARGET_BACK_FOCUS_MM).abs() < 5.0, "{}", f.back_focus_mm);
+        assert!(
+            (f.back_focus_mm - TARGET_BACK_FOCUS_MM).abs() < 5.0,
+            "{}",
+            f.back_focus_mm
+        );
         assert!(
             report.rms_um_after[2] < 0.5 * report.rms_um_before[2],
             "corner {} vs {}",
@@ -580,7 +633,11 @@ mod tests {
             report.rms_um_before[2]
         );
         let airy_um = 1.22 * 0.55 * design.system_focal_ratio;
-        assert!(report.rms_um_after[0] < airy_um, "centre {}", report.rms_um_after[0]);
+        assert!(
+            report.rms_um_after[0] < airy_um,
+            "centre {}",
+            report.rms_um_after[0]
+        );
 
         let again = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap();
         assert_eq!(again, report);

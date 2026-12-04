@@ -93,9 +93,16 @@ mod tests {
         let nd = 587.5618;
         assert!((Glass::NBk7.index(nd) - 1.5168).abs() < 1e-4);
         assert!((Glass::NSf6.index(nd) - 1.80518).abs() < 1e-4);
-        let published = [1.5168, 1.52249, 1.53996, 1.62041, 1.69100, 1.62005, 1.64769, 1.80518];
+        let published = [
+            1.5168, 1.52249, 1.53996, 1.62041, 1.69100, 1.62005, 1.64769, 1.80518,
+        ];
         for (glass, n) in Glass::ALL.into_iter().zip(published) {
-            assert!((glass.index(nd) - n).abs() < 2e-4, "{} {}", glass.name(), glass.index(nd));
+            assert!(
+                (glass.index(nd) - n).abs() < 2e-4,
+                "{} {}",
+                glass.name(),
+                glass.index(nd)
+            );
         }
         // Normal dispersion: blue bends more than red.
         for glass in Glass::ALL {

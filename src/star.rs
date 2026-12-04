@@ -8,6 +8,7 @@
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
+use crate::figure::PrimaryFigure;
 use crate::flattener::Flattener;
 use crate::optics::Design;
 use crate::trace::{Misalignment, Ray, System, Vec3};
@@ -84,6 +85,7 @@ pub fn simulate(
     design: &Design,
     settings: &StarSettings,
     flattener: Option<&Flattener>,
+    figure: Option<&PrimaryFigure>,
 ) -> Result<StarResult, String> {
     if !settings.defocus_mm.is_finite() {
         return Err("The focuser travel must be a number.".to_string());
@@ -99,6 +101,10 @@ pub fn simulate(
 
     let build = |mis: &Misalignment| {
         let system = System::from_design(design, mis);
+        let system = match figure {
+            Some(sag) => system.with_primary_figure(sag.clone()),
+            None => system,
+        };
         match flattener {
             Some(f) => system.with_flattener(f, settings.wavelength_nm),
             None => system,
@@ -369,8 +375,12 @@ fn diffraction<const N: usize>(
         for j in 0..PROBE_GRID {
             for i in 0..PROBE_GRID {
                 let here = opd[j * PROBE_GRID + i];
-                let right = (i + 1 < PROBE_GRID).then(|| opd[j * PROBE_GRID + i + 1]).flatten();
-                let below = (j + 1 < PROBE_GRID).then(|| opd[(j + 1) * PROBE_GRID + i]).flatten();
+                let right = (i + 1 < PROBE_GRID)
+                    .then(|| opd[j * PROBE_GRID + i + 1])
+                    .flatten();
+                let below = (j + 1 < PROBE_GRID)
+                    .then(|| opd[(j + 1) * PROBE_GRID + i])
+                    .flatten();
                 if let Some(here) = here {
                     for other in [right, below].into_iter().flatten() {
                         slope = slope.max((other - here).abs() / probe_spacing);
@@ -486,7 +496,8 @@ fn psf(
     let mut data = vec![0.0; n_pad * n_pad];
     for r in 0..n_pad {
         for c in 0..n_pad {
-            data[r * n_pad + c] = field[((r + half) % n_pad) * n_pad + (c + half) % n_pad].norm_sqr();
+            data[r * n_pad + c] =
+                field[((r + half) % n_pad) * n_pad + (c + half) % n_pad].norm_sqr();
         }
     }
     Psf {
@@ -598,7 +609,7 @@ fn edge_centre(system: &System, field: (f64, f64), z: f64, inner: bool) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optics::{compute, DesignInput};
+    use crate::optics::{DesignInput, compute};
 
     fn classical() -> Design {
         compute(&DesignInput::default()).unwrap()
@@ -612,6 +623,7 @@ mod tests {
                 defocus_mm,
                 ..StarSettings::default()
             },
+            None,
             None,
         )
         .unwrap()
@@ -692,7 +704,11 @@ mod tests {
             },
             1.0,
         );
-        assert!(result.pointing_shift_arcsec > 1.0, "{}", result.pointing_shift_arcsec);
+        assert!(
+            result.pointing_shift_arcsec > 1.0,
+            "{}",
+            result.pointing_shift_arcsec
+        );
         assert!(result.rms_spot_um > 1.0, "{}", result.rms_spot_um);
         // Re-pointing puts the best-focus image back on the sensor centre.
         let (_, cy, _) = moments(&result.intra);
@@ -714,18 +730,26 @@ mod tests {
         let plus = tilt(3.0);
         let minus = tilt(-3.0);
         assert!(plus.warning.is_none(), "{:?}", plus.warning);
-        assert!(plus.pointing_shift_arcsec > 1.0, "{}", plus.pointing_shift_arcsec);
+        assert!(
+            plus.pointing_shift_arcsec > 1.0,
+            "{}",
+            plus.pointing_shift_arcsec
+        );
         assert!(plus.rms_spot_um > 1.0, "{}", plus.rms_spot_um);
         // Flipping the tilt mirrors the pattern about the y axis.
         assert!(
-            ((plus.pointing_shift_arcsec - minus.pointing_shift_arcsec) / plus.pointing_shift_arcsec)
+            ((plus.pointing_shift_arcsec - minus.pointing_shift_arcsec)
+                / plus.pointing_shift_arcsec)
                 .abs()
                 < 0.01
         );
         assert!(((plus.rms_spot_um - minus.rms_spot_um) / plus.rms_spot_um).abs() < 0.05);
         let (px, py, _) = moments(&plus.extra);
         let (mx, my, _) = moments(&minus.extra);
-        assert!((px + mx).abs() < 0.5 && (py - my).abs() < 0.5, "{px},{py} vs {mx},{my}");
+        assert!(
+            (px + mx).abs() < 0.5 && (py - my).abs() < 0.5,
+            "{px},{py} vs {mx},{my}"
+        );
     }
 
     #[test]
@@ -759,6 +783,7 @@ mod tests {
                 ..StarSettings::default()
             },
             None,
+            None,
         );
         assert!(result.is_err());
         let partial = run(
@@ -781,6 +806,7 @@ mod tests {
                 ..StarSettings::default()
             },
             None,
+            None,
         )
         .unwrap()
     }
@@ -790,7 +816,15 @@ mod tests {
         let system = System::from_design(&design, &Misalignment::default());
         let (spacing, rays) = pupil_grid(&system, (0.0, 0.0), 64);
         let point = Vec3::new(0.0, 0.0, design.input.back_focal_mm);
-        let psf = psf(&rays, 64, spacing, point, 550e-6, design.system_focal_length_mm, 1024);
+        let psf = psf(
+            &rays,
+            64,
+            spacing,
+            point,
+            550e-6,
+            design.system_focal_length_mm,
+            1024,
+        );
         (design, psf)
     }
 
@@ -864,7 +898,15 @@ mod tests {
 
         let (spacing, grid) = pupil_grid(&system, field, 128);
         let point = Vec3::new(0.0, 0.0, z);
-        let psf = psf(&grid, 128, spacing, point, 550e-6, design.system_focal_length_mm, 512);
+        let psf = psf(
+            &grid,
+            128,
+            spacing,
+            point,
+            550e-6,
+            design.system_focal_length_mm,
+            512,
+        );
         let n = psf.size;
         let (mut weight, mut y) = (0.0, 0.0);
         for r in 0..n {
@@ -876,7 +918,10 @@ mod tests {
         }
         let actual = y / weight;
         assert!(expected.abs() > 1e-3, "rays moved only {expected} mm");
-        assert!(((actual - expected) / expected).abs() < 0.1, "{actual} vs {expected} mm");
+        assert!(
+            ((actual - expected) / expected).abs() < 0.1,
+            "{actual} vs {expected} mm"
+        );
     }
 
     #[test]
@@ -909,7 +954,7 @@ mod tests {
 
     #[test]
     fn aligned_donuts_with_the_flattener_stay_concentric_and_equal() {
-        use crate::flattener::{optimise, FULL_FRAME_HALF_DIAGONAL_MM};
+        use crate::flattener::{FULL_FRAME_HALF_DIAGONAL_MM, optimise};
         use crate::optics::{DesignKind, FocalDriver};
         let design = compute(&DesignInput {
             kind: DesignKind::RitcheyChretien,
@@ -922,12 +967,14 @@ mod tests {
             full_field_deg: 0.75,
         })
         .unwrap();
-        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap().flattener;
+        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM)
+            .unwrap()
+            .flattener;
         let settings = StarSettings {
             defocus_mm: 1.0,
             ..StarSettings::default()
         };
-        let result = simulate(&design, &settings, Some(&flattener)).unwrap();
+        let result = simulate(&design, &settings, Some(&flattener), None).unwrap();
         assert!(result.warning.is_none(), "{:?}", result.warning);
         assert!(result.focus_shift_mm.abs() < 1e-4 && result.pointing_shift_arcsec < 0.01);
         let (ix, iy, ir) = moments(&result.intra);

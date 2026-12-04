@@ -1,11 +1,17 @@
 //! The desktop window: inputs, prescription, and a scale layout.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use plop::model::{CellKind, Glass, LateralSupport};
 
-use crate::flattener::{self, Flattener, FlattenerReport, CLEAR_RADIUS_MM, FULL_FRAME_HALF_DIAGONAL_MM};
+use crate::cell::{self, CellSetup};
+use crate::figure::PrimaryFigure;
+use crate::flattener::{
+    self, CLEAR_RADIUS_MM, FULL_FRAME_HALF_DIAGONAL_MM, Flattener, FlattenerReport,
+};
 use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FocalDriver};
 use crate::oslo;
 use crate::report;
@@ -25,6 +31,7 @@ struct StarCache {
     input: DesignInput,
     settings: StarSettings,
     flattener: Option<Flattener>,
+    figure: Option<PrimaryFigure>,
     result: Result<StarResult, String>,
     textures: Option<[egui::TextureHandle; 3]>,
 }
@@ -35,7 +42,13 @@ struct SpotCache {
     settings: SpotSettings,
     flattener: Option<Flattener>,
     mis: Misalignment,
+    figure: Option<PrimaryFigure>,
     result: Result<SpotDiagram, String>,
+}
+
+struct CellOpt {
+    stamp: cell::OptStamp,
+    result: Result<plop::model::Cell, String>,
 }
 
 pub struct MyCass {
@@ -53,6 +66,13 @@ pub struct MyCass {
     flattener_job: Option<mpsc::Receiver<(DesignInput, Result<FlattenerReport, String>)>>,
     flattener_error: Option<String>,
     spacing_offset_mm: f64,
+    cell: CellSetup,
+    cell_on: bool,
+    /// Factored plate, kept while only the pads or the altitude change.
+    plate: Option<(cell::PlateKey, plop::fem::Plate)>,
+    cell_cache: Option<(cell::FigureKey, Result<PrimaryFigure, String>)>,
+    cell_job: Option<mpsc::Receiver<CellOpt>>,
+    cell_note: Option<String>,
 }
 
 impl MyCass {
@@ -72,7 +92,24 @@ impl MyCass {
             flattener_job: None,
             flattener_error: None,
             spacing_offset_mm: 0.0,
+            cell: CellSetup::default(),
+            cell_on: false,
+            plate: None,
+            cell_cache: None,
+            cell_job: None,
+            cell_note: None,
         }
+    }
+
+    /// The primary figure the ray trace should add, when Cell sag is on and the solve succeeded.
+    fn traced_figure(&self) -> Option<PrimaryFigure> {
+        if !self.cell_on {
+            return None;
+        }
+        self.cell_cache
+            .as_ref()
+            .and_then(|(_, result)| result.as_ref().ok())
+            .cloned()
     }
 
     /// The flattener every view should trace through, if it is switched on.
@@ -116,17 +153,327 @@ impl MyCass {
                         }
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100))
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.flattener_job = None;
                     self.flattener_error = Some("The optimiser stopped unexpectedly.".to_string());
                 }
             }
         }
-        if self.flattener.as_ref().is_some_and(|(input, _)| *input != self.input) {
+        if self
+            .flattener
+            .as_ref()
+            .is_some_and(|(input, _)| *input != self.input)
+        {
             self.flattener = None;
             self.flattener_on = false;
             self.spacing_offset_mm = 0.0;
+        }
+    }
+
+    fn poll_cell(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.cell_job else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(opt) => {
+                self.cell_job = None;
+                match opt.result {
+                    Ok(cell) if self.opt_stamp().as_ref() == Some(&opt.stamp) => {
+                        self.cell.cell = cell;
+                        self.cell_note = Some(
+                            "Support radii set for the smallest sag after refocus.".to_string(),
+                        );
+                    }
+                    Ok(_) => {
+                        self.cell_note = Some(
+                            "That optimisation was for a different blank, so it was left unused."
+                                .to_string(),
+                        );
+                    }
+                    Err(error) => self.cell_note = Some(error),
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cell_job = None;
+                self.cell_note = Some("The cell optimisation stopped unexpectedly.".to_string());
+            }
+        }
+    }
+
+    fn opt_stamp(&self) -> Option<cell::OptStamp> {
+        let design = optics::compute(&self.input).ok()?;
+        cell::opt_stamp(&design, &self.cell).ok()
+    }
+
+    fn start_cell_optimise(&mut self, ctx: &egui::Context, design: &Design) {
+        let stamp = match cell::opt_stamp(design, &self.cell) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                self.cell_note = Some(error);
+                return;
+            }
+        };
+        let mirror = stamp.mirror.clone();
+        let cell = self.cell.cell.clone();
+        let altitude = self.cell.altitude_deg;
+        let lateral = self.cell.lateral;
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = plop::optimize::minimize(
+                &mirror,
+                cell::MESH_RINGS,
+                &cell,
+                true,
+                altitude,
+                lateral,
+                |_, _, _| {},
+                &AtomicBool::new(false),
+            )
+            .map(|report| report.cell);
+            let _ = sender.send(CellOpt { stamp, result });
+            ctx.request_repaint();
+        });
+        self.cell_job = Some(receiver);
+        self.cell_note = None;
+    }
+
+    /// Solve the plate when the blank or the cell changed.
+    fn ensure_cell(&mut self, design: &Design) {
+        self.cell.cell.clamp_params();
+        let key = cell::figure_key(design, &self.cell);
+        if self
+            .cell_cache
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == &key)
+        {
+            return;
+        }
+        let plate_ready = self
+            .plate
+            .as_ref()
+            .is_some_and(|(plate_key, _)| plate_key == &key.plate);
+        if !plate_ready {
+            match cell::build_plate(design, &self.cell) {
+                Ok(plate) => self.plate = Some((key.plate.clone(), plate)),
+                Err(error) => {
+                    self.plate = None;
+                    self.cell_cache = Some((key, Err(error)));
+                    return;
+                }
+            }
+        }
+        let result = match self.plate.as_ref() {
+            Some((_, plate)) => cell::figure_from_plate(plate, design, &self.cell),
+            None => Err("The plate model is missing.".to_string()),
+        };
+        self.cell_cache = Some((key, result));
+    }
+
+    fn cell_section(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Primary cell").strong());
+        ui.label(
+            egui::RichText::new(
+                "The ideal conic is sent to plop. The sag it returns is added to that conic \
+                 when Cell sag is on, in the Airy disk, the diffraction images and the spots.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.checkbox(&mut self.cell_on, "Cell sag").on_hover_text(
+            "Trace the primary as the design conic plus the cell's gravitational sag.",
+        );
+        if let Ok(design) = design {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Ideal conic sagitta {:.3} mm",
+                    design.primary_sagitta_mm
+                ))
+                .weak()
+                .small(),
+            );
+        }
+
+        number_row(
+            ui,
+            "Edge thickness",
+            &mut self.cell.edge_thickness_mm,
+            0.1,
+            1.0,
+            80.0,
+            " mm",
+        );
+        ui.label(
+            egui::RichText::new(
+                "Bending follows the inverse cube of the edge thickness. The starting value is thin \
+                 so the Airy disk changes when Cell sag is switched on; a finished mirror is often thicker.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.label("Glass");
+        egui::ComboBox::from_id_salt("cell_glass")
+            .selected_text(self.cell.glass.label())
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for glass in Glass::all() {
+                    if glass == Glass::Custom {
+                        continue;
+                    }
+                    ui.selectable_value(&mut self.cell.glass, glass, glass.label());
+                }
+            });
+        ui.checkbox(&mut self.cell.flat_back, "Flat back");
+        ui.checkbox(
+            &mut self.cell.perforated,
+            "Central hole (axial secondary size)",
+        );
+        number_row(
+            ui,
+            "Altitude",
+            &mut self.cell.altitude_deg,
+            0.5,
+            0.0,
+            90.0,
+            " °",
+        );
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.cell.lateral, LateralSupport::Sling, "Sling");
+            ui.radio_value(&mut self.cell.lateral, LateralSupport::Glued, "Glued pads");
+        });
+
+        ui.label("Cell");
+        let kind_before = self.cell.cell.kind;
+        egui::ComboBox::from_id_salt("cell_kind")
+            .selected_text(self.cell.cell.kind.label())
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for kind in [
+                    CellKind::Three,
+                    CellKind::Six,
+                    CellKind::Nine,
+                    CellKind::Eighteen,
+                    CellKind::TwentySeven,
+                ] {
+                    ui.selectable_value(&mut self.cell.cell.kind, kind, kind.label());
+                }
+            });
+        if self.cell.cell.kind != kind_before {
+            self.cell.cell.apply_kind_defaults();
+        }
+        let kind = self.cell.cell.kind;
+        if matches!(
+            kind,
+            CellKind::Nine | CellKind::Eighteen | CellKind::TwentySeven
+        ) {
+            number_row(
+                ui,
+                "Inner radius",
+                &mut self.cell.cell.r1,
+                0.002,
+                0.12,
+                0.92,
+                "",
+            );
+            number_row(
+                ui,
+                "Outer radius",
+                &mut self.cell.cell.r2,
+                0.002,
+                0.12,
+                0.92,
+                "",
+            );
+        } else {
+            number_row(
+                ui,
+                "Support radius",
+                &mut self.cell.cell.r1,
+                0.002,
+                0.12,
+                0.92,
+                "",
+            );
+        }
+        if !matches!(kind, CellKind::Three) {
+            number_row(
+                ui,
+                "Pad spacing",
+                &mut self.cell.cell.spacing_deg,
+                0.1,
+                6.0,
+                80.0,
+                " °",
+            );
+        }
+        number_row(
+            ui,
+            "Rotation",
+            &mut self.cell.cell.rotation_deg,
+            0.5,
+            -180.0,
+            180.0,
+            " °",
+        );
+        ui.label(
+            egui::RichText::new(
+                "Radii are fractions of the mirror radius. 90° altitude is the zenith.",
+            )
+            .weak()
+            .small(),
+        );
+
+        let ctx = ui.ctx().clone();
+        let running = self.cell_job.is_some();
+        if ui
+            .add_enabled(
+                design.is_ok() && !running,
+                egui::Button::new("Optimise cell"),
+            )
+            .on_hover_text("Move the support radii to minimise the sag that remains after refocus.")
+            .clicked()
+        {
+            if let Ok(design) = design {
+                self.start_cell_optimise(&ctx, design);
+            }
+        }
+        if running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Moving the support radii…");
+            });
+        }
+        if let Some(note) = &self.cell_note {
+            ui.label(egui::RichText::new(note).weak().small());
+        }
+        match self.cell_cache.as_ref().map(|(_, result)| result) {
+            Some(Ok(figure)) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Fixed focus   {:>7.1} nm RMS   {:>7.1} nm PV\n\
+                         After refocus {:>7.1} nm RMS   {:>7.1} nm PV\n\
+                         {:.3} λ surface at 550 nm after refocus\n\
+                         Zernike fit residual {:.1} nm RMS",
+                        figure.rms_nm,
+                        figure.pv_nm,
+                        figure.rms_refocus_nm,
+                        figure.pv_refocus_nm,
+                        figure.rms_refocus_nm / 550.0,
+                        figure.fit_residual_nm,
+                    ))
+                    .monospace(),
+                );
+            }
+            Some(Err(error)) => {
+                ui.label(egui::RichText::new(error).color(ui.visuals().warn_fg_color));
+            }
+            None => {}
         }
     }
 
@@ -161,7 +508,9 @@ impl MyCass {
             ui.label(egui::RichText::new(error).color(ui.visuals().warn_fg_color));
         }
         if let Some((_, report)) = &self.flattener {
-            ui.label(egui::RichText::new(flattener_table(report, self.spacing_offset_mm)).monospace());
+            ui.label(
+                egui::RichText::new(flattener_table(report, self.spacing_offset_mm)).monospace(),
+            );
             number_row(
                 ui,
                 "Spacing offset to the sensor",
@@ -251,13 +600,12 @@ impl MyCass {
         );
         if let Ok(design) = design {
             ui.label(
-                egui::RichText::new(format!(
-                    "Image diameter {:.2} mm",
-                    design.image_diameter_mm
-                ))
-                .weak(),
+                egui::RichText::new(format!("Image diameter {:.2} mm", design.image_diameter_mm))
+                    .weak(),
             );
         }
+
+        self.cell_section(ui, design);
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -292,8 +640,7 @@ impl MyCass {
 
         if let Some(copied) = self.copied_at {
             if copied.elapsed() < Duration::from_secs(2) {
-                ui.ctx()
-                    .request_repaint_after(Duration::from_millis(200));
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
         }
         if !self.status.is_empty() {
@@ -324,6 +671,9 @@ impl MyCass {
                 egui::Checkbox::new(&mut self.flattener_on, "Flattener on"),
             )
             .on_disabled_hover_text("Optimise a flattener on the Prescription tab first.");
+            ui.checkbox(&mut self.cell_on, "Cell sag").on_hover_text(
+                "Add plop's primary sag to the Airy disk, the diffraction images and the spots.",
+            );
         });
         ui.separator();
         match (self.tab, design) {
@@ -358,34 +708,140 @@ impl MyCass {
     fn collimation_controls(&mut self, ui: &mut egui::Ui) {
         let mis = &mut self.star.mis;
         ui.label(egui::RichText::new("Secondary").strong());
-        number_row(ui, "Decenter x", &mut mis.decenter_x_mm, 0.005, -50.0, 50.0, " mm");
-        number_row(ui, "Decenter y", &mut mis.decenter_y_mm, 0.005, -50.0, 50.0, " mm");
-        number_row(ui, "Despace Δz", &mut mis.despace_mm, 0.005, -50.0, 50.0, " mm");
-        ui.label(egui::RichText::new("+ moves the secondary away from the primary.").weak().small());
-        number_row(ui, "Tilt about x", &mut mis.tilt_x_arcmin, 0.05, -120.0, 120.0, " arcmin");
-        number_row(ui, "Tilt about y", &mut mis.tilt_y_arcmin, 0.05, -120.0, 120.0, " arcmin");
-        ui.label(egui::RichText::new("Tilt pivots on the secondary vertex.").weak().small());
-
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("Primary").strong());
-        number_row(ui, "Tilt about x", &mut mis.primary_tilt_x_arcmin, 0.05, -120.0, 120.0, " arcmin");
-        number_row(ui, "Tilt about y", &mut mis.primary_tilt_y_arcmin, 0.05, -120.0, 120.0, " arcmin");
+        number_row(
+            ui,
+            "Decenter x",
+            &mut mis.decenter_x_mm,
+            0.005,
+            -50.0,
+            50.0,
+            " mm",
+        );
+        number_row(
+            ui,
+            "Decenter y",
+            &mut mis.decenter_y_mm,
+            0.005,
+            -50.0,
+            50.0,
+            " mm",
+        );
+        number_row(
+            ui,
+            "Despace Δz",
+            &mut mis.despace_mm,
+            0.005,
+            -50.0,
+            50.0,
+            " mm",
+        );
         ui.label(
-            egui::RichText::new("Tilt pivots on the primary vertex. The camera stays on the tube axis.")
+            egui::RichText::new("+ moves the secondary away from the primary.")
+                .weak()
+                .small(),
+        );
+        number_row(
+            ui,
+            "Tilt about x",
+            &mut mis.tilt_x_arcmin,
+            0.05,
+            -120.0,
+            120.0,
+            " arcmin",
+        );
+        number_row(
+            ui,
+            "Tilt about y",
+            &mut mis.tilt_y_arcmin,
+            0.05,
+            -120.0,
+            120.0,
+            " arcmin",
+        );
+        ui.label(
+            egui::RichText::new("Tilt pivots on the secondary vertex.")
                 .weak()
                 .small(),
         );
 
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Star test").strong());
-        number_row(ui, "Focuser travel ±δ", &mut self.star.defocus_mm, 0.02, 0.0, 50.0, " mm");
-        number_row(ui, "Star field x", &mut self.star.field_arcmin.0, 0.1, -600.0, 600.0, " arcmin");
-        number_row(ui, "Star field y", &mut self.star.field_arcmin.1, 0.1, -600.0, 600.0, " arcmin");
-        number_row(ui, "Wavelength", &mut self.star.wavelength_nm, 1.0, 350.0, 1100.0, " nm");
+        ui.label(egui::RichText::new("Primary").strong());
+        number_row(
+            ui,
+            "Tilt about x",
+            &mut mis.primary_tilt_x_arcmin,
+            0.05,
+            -120.0,
+            120.0,
+            " arcmin",
+        );
+        number_row(
+            ui,
+            "Tilt about y",
+            &mut mis.primary_tilt_y_arcmin,
+            0.05,
+            -120.0,
+            120.0,
+            " arcmin",
+        );
+        ui.label(
+            egui::RichText::new(
+                "Tilt pivots on the primary vertex. The camera stays on the tube axis.",
+            )
+            .weak()
+            .small(),
+        );
 
         ui.add_space(8.0);
-        ui.radio_value(&mut self.star.model, ImageModel::Geometric, "Geometric (ray trace)");
-        ui.radio_value(&mut self.star.model, ImageModel::Diffraction, "Diffraction (FFT)");
+        ui.label(egui::RichText::new("Star test").strong());
+        number_row(
+            ui,
+            "Focuser travel ±δ",
+            &mut self.star.defocus_mm,
+            0.02,
+            0.0,
+            50.0,
+            " mm",
+        );
+        number_row(
+            ui,
+            "Star field x",
+            &mut self.star.field_arcmin.0,
+            0.1,
+            -600.0,
+            600.0,
+            " arcmin",
+        );
+        number_row(
+            ui,
+            "Star field y",
+            &mut self.star.field_arcmin.1,
+            0.1,
+            -600.0,
+            600.0,
+            " arcmin",
+        );
+        number_row(
+            ui,
+            "Wavelength",
+            &mut self.star.wavelength_nm,
+            1.0,
+            350.0,
+            1100.0,
+            " nm",
+        );
+
+        ui.add_space(8.0);
+        ui.radio_value(
+            &mut self.star.model,
+            ImageModel::Geometric,
+            "Geometric (ray trace)",
+        );
+        ui.radio_value(
+            &mut self.star.model,
+            ImageModel::Diffraction,
+            "Diffraction (FFT)",
+        );
         ui.add_space(8.0);
         if ui.button("Reset").clicked() {
             self.star = StarSettings::default();
@@ -394,19 +850,18 @@ impl MyCass {
 
     /// Re-run the simulation only when the design or the settings changed.
     fn refresh_star(&mut self, ctx: &egui::Context, design: &Design) {
-        let fresh = self
-            .star_cache
-            .as_ref()
-            .is_some_and(|cache| {
-                cache.input == design.input
-                    && cache.settings == self.star
-                    && cache.flattener == self.active_flattener()
-            });
+        let figure = self.traced_figure();
+        let fresh = self.star_cache.as_ref().is_some_and(|cache| {
+            cache.input == design.input
+                && cache.settings == self.star
+                && cache.flattener == self.active_flattener()
+                && cache.figure == figure
+        });
         if fresh {
             return;
         }
         let flattener = self.active_flattener();
-        let result = star::simulate(design, &self.star, flattener.as_ref());
+        let result = star::simulate(design, &self.star, flattener.as_ref(), figure.as_ref());
         let textures = result.as_ref().ok().map(|result| {
             [
                 star_texture(ctx, "intra", &result.intra),
@@ -418,6 +873,7 @@ impl MyCass {
             input: design.input.clone(),
             settings: self.star,
             flattener,
+            figure,
             result,
             textures,
         });
@@ -481,6 +937,7 @@ impl MyCass {
             ),
         ];
         ui.label(egui::RichText::new(lines.join("\n")).monospace());
+        self.cell_trace_note(ui);
         ui.label(
             egui::RichText::new(
                 "Seen looking along the light toward the camera, +y up and +x right. \
@@ -491,6 +948,35 @@ impl MyCass {
             .weak()
             .small(),
         );
+    }
+
+    fn cell_trace_note(&self, ui: &mut egui::Ui) {
+        if !self.cell_on {
+            return;
+        }
+        match self.cell_cache.as_ref().map(|(_, result)| result) {
+            Some(Ok(figure)) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Primary cell sag is on: {:.1} nm RMS after refocus ({:.3} λ at 550 nm). \
+                         Best focus has taken out the cell's change of curvature.",
+                        figure.rms_refocus_nm,
+                        figure.rms_refocus_nm / 550.0
+                    ))
+                    .weak()
+                    .small(),
+                );
+            }
+            Some(Err(error)) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Cell sag failed ({error}). These images use the ideal primary."
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                );
+            }
+            None => {}
+        }
     }
 
     fn spot_panel(&mut self, ui: &mut egui::Ui, design: &Design) {
@@ -507,27 +993,62 @@ impl MyCass {
 
     fn spot_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Sensor").strong());
-        ui.radio_value(&mut self.spot.focus, SensorFocus::Centre, "Focus on the centre star");
-        ui.radio_value(&mut self.spot.focus, SensorFocus::Field, "Best focus over the field");
+        ui.radio_value(
+            &mut self.spot.focus,
+            SensorFocus::Centre,
+            "Focus on the centre star",
+        );
+        ui.radio_value(
+            &mut self.spot.focus,
+            SensorFocus::Field,
+            "Best focus over the field",
+        );
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Field").strong());
-        ui.radio_value(&mut self.spot.field, FieldExtent::Design, "Design field circle");
-        ui.radio_value(&mut self.spot.field, FieldExtent::FullFrame, "Full-frame sensor 36 × 24 mm");
+        ui.radio_value(
+            &mut self.spot.field,
+            FieldExtent::Design,
+            "Design field circle",
+        );
+        ui.radio_value(
+            &mut self.spot.field,
+            FieldExtent::FullFrame,
+            "Full-frame sensor 36 × 24 mm",
+        );
         ui.add_space(4.0);
-        number_row(ui, "Focus offset", &mut self.spot.focus_offset_mm, 0.005, -20.0, 20.0, " mm");
+        number_row(
+            ui,
+            "Focus offset",
+            &mut self.spot.focus_offset_mm,
+            0.005,
+            -20.0,
+            20.0,
+            " mm",
+        );
         ui.label(
             egui::RichText::new("From the chosen best focus. + moves away from the primary.")
                 .weak()
                 .small(),
         );
-        number_row(ui, "Wavelength", &mut self.spot.wavelength_nm, 1.0, 350.0, 1100.0, " nm");
+        number_row(
+            ui,
+            "Wavelength",
+            &mut self.spot.wavelength_nm,
+            1.0,
+            350.0,
+            1100.0,
+            " nm",
+        );
         ui.label(
             egui::RichText::new("Sets the Airy disk and the flattener's glass index.")
                 .weak()
                 .small(),
         );
         ui.add_space(8.0);
-        ui.checkbox(&mut self.spot.apply_misalignment, "Apply collimation errors");
+        ui.checkbox(
+            &mut self.spot.apply_misalignment,
+            "Apply collimation errors",
+        );
         ui.label(
             egui::RichText::new("Uses the decenter, despace and tilts from the Collimation tab.")
                 .weak()
@@ -540,11 +1061,13 @@ impl MyCass {
     }
 
     fn refresh_spots(&mut self, design: &Design) {
+        let figure = self.traced_figure();
         let fresh = self.spot_cache.as_ref().is_some_and(|cache| {
             cache.input == design.input
                 && cache.settings == self.spot
                 && cache.mis == self.star.mis
                 && cache.flattener == self.active_flattener()
+                && cache.figure == figure
         });
         if fresh {
             return;
@@ -555,7 +1078,14 @@ impl MyCass {
             settings: self.spot,
             flattener,
             mis: self.star.mis,
-            result: spot::simulate(design, &self.star.mis, &self.spot, flattener.as_ref()),
+            figure: figure.clone(),
+            result: spot::simulate(
+                design,
+                &self.star.mis,
+                &self.spot,
+                flattener.as_ref(),
+                figure.as_ref(),
+            ),
         });
     }
 
@@ -586,14 +1116,22 @@ impl MyCass {
                 "{:<26} {:+.4} mm  (+ is away from the primary)",
                 "Sensor from back focus", diagram.sensor_shift_mm
             ),
-            format!("{:<26} {:.2} µm", "Airy disk radius", diagram.airy_radius_um),
+            format!(
+                "{:<26} {:.2} µm",
+                "Airy disk radius", diagram.airy_radius_um
+            ),
         ];
         ui.label(egui::RichText::new(lines.join("\n")).monospace());
+        self.cell_trace_note(ui);
         let field = match cache.settings.field {
             FieldExtent::Design => "the field circle",
             FieldExtent::FullFrame => "a 36 × 24 mm sensor",
         };
-        let lenses = if cache.flattener.is_some() { " through the flattener" } else { "" };
+        let lenses = if cache.flattener.is_some() {
+            " through the flattener"
+        } else {
+            ""
+        };
         ui.label(
             egui::RichText::new(format!(
                 "Stars at the centre, edges and corners of {field} on one flat sensor{lenses}, \
@@ -702,7 +1240,11 @@ impl MyCass {
 impl eframe::App for MyCass {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_flattener(ui.ctx());
+        self.poll_cell(ui.ctx());
         let design = optics::compute(&self.input);
+        if let Ok(design) = &design {
+            self.ensure_cell(design);
+        }
         egui::Panel::left("inputs")
             .default_size(300.0)
             .min_size(260.0)
@@ -756,7 +1298,12 @@ fn flattener_table(report: &FlattenerReport, spacing_offset_mm: f64) -> String {
         }
     };
     let edges = f.edge_thickness_mm();
-    let rms = |values: &[f64; 3]| format!("{:>7.2} {:>7.2} {:>7.2} µm", values[0], values[1], values[2]);
+    let rms = |values: &[f64; 3]| {
+        format!(
+            "{:>7.2} {:>7.2} {:>7.2} µm",
+            values[0], values[1], values[2]
+        )
+    };
     let mut lines = Vec::new();
     for k in 0..2 {
         lines.push(format!(
@@ -786,11 +1333,25 @@ fn flattener_table(report: &FlattenerReport, spacing_offset_mm: f64) -> String {
         "Last lens to sensor",
         f.back_focus_mm + spacing_offset_mm
     ));
-    lines.push(format!("{:<26} {:.4}×", "Magnification", report.magnification));
+    lines.push(format!(
+        "{:<26} {:.4}×",
+        "Magnification", report.magnification
+    ));
     lines.push(String::new());
-    lines.push(format!("{:<26} {:>7} {:>7} {:>7}", "RMS spot, F/d/C, flat", "centre", "0.7", "corner"));
-    lines.push(format!("{:<26} {}", "Without flattener", rms(&report.rms_um_before)));
-    lines.push(format!("{:<26} {}", "With flattener", rms(&report.rms_um_after)));
+    lines.push(format!(
+        "{:<26} {:>7} {:>7} {:>7}",
+        "RMS spot, F/d/C, flat", "centre", "0.7", "corner"
+    ));
+    lines.push(format!(
+        "{:<26} {}",
+        "Without flattener",
+        rms(&report.rms_um_before)
+    ));
+    lines.push(format!(
+        "{:<26} {}",
+        "With flattener",
+        rms(&report.rms_um_after)
+    ));
     lines.join("\n")
 }
 
@@ -824,17 +1385,31 @@ fn draw_star(
         egui::Color32::WHITE,
     );
     let faint = egui::Color32::from_rgb(130, 132, 138);
-    let cross = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(224, 176, 96, 120));
+    let cross = egui::Stroke::new(
+        1.0,
+        egui::Color32::from_rgba_unmultiplied(224, 176, 96, 120),
+    );
     let centre = rect.center();
     painter.line_segment(
-        [egui::pos2(centre.x, rect.top()), egui::pos2(centre.x, rect.bottom())],
+        [
+            egui::pos2(centre.x, rect.top()),
+            egui::pos2(centre.x, rect.bottom()),
+        ],
         cross,
     );
     painter.line_segment(
-        [egui::pos2(rect.left(), centre.y), egui::pos2(rect.right(), centre.y)],
+        [
+            egui::pos2(rect.left(), centre.y),
+            egui::pos2(rect.right(), centre.y),
+        ],
         cross,
     );
-    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, faint), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, faint),
+        egui::StrokeKind::Inside,
+    );
 
     let text = egui::Color32::from_rgb(220, 220, 216);
     painter.text(
@@ -892,9 +1467,17 @@ fn draw_spots(ui: &mut egui::Ui, diagram: &SpotDiagram, side: f32, cells: i32) {
     for spot in &diagram.spots {
         let (column, row) = spot.cell;
         let min = rect.left_top()
-            + egui::vec2((column + offset) as f32 * side, (row + offset) as f32 * side);
+            + egui::vec2(
+                (column + offset) as f32 * side,
+                (row + offset) as f32 * side,
+            );
         let cell = egui::Rect::from_min_size(min, egui::vec2(side, side));
-        painter.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, faint), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            cell,
+            0.0,
+            egui::Stroke::new(1.0, faint),
+            egui::StrokeKind::Inside,
+        );
         let centre = cell.center();
         painter.circle_stroke(centre, (diagram.airy_radius_um * um_to_px) as f32, airy);
         for &(x, y) in &spot.points_um {
@@ -967,8 +1550,7 @@ const LAYOUT_WAVELENGTH_NM: f64 = 587.56;
 fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>) {
     ui.label(egui::RichText::new("Layout").strong());
     let width = ui.available_width();
-    let (response, painter) =
-        ui.allocate_painter(egui::vec2(width, 250.0), egui::Sense::hover());
+    let (response, painter) = ui.allocate_painter(egui::vec2(width, 250.0), egui::Sense::hover());
     let rect = response.rect;
 
     let diameter = design.input.primary_diameter_mm;
@@ -978,7 +1560,10 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
     let separation = design.mirror_separation_mm;
     let back = design.input.back_focal_mm;
     let lenses = flattener.map(|f| f.lens_group());
-    let last_lens_z = lenses.as_ref().and_then(|l| l.surfaces.last()).map(|s| s.z_mm);
+    let last_lens_z = lenses
+        .as_ref()
+        .and_then(|l| l.surfaces.last())
+        .map(|s| s.z_mm);
     // The sensor stays where the flattener was optimised to focus; a spacing
     // offset only moves the lenses.
     let sensor = match (flattener, last_lens_z) {
@@ -995,8 +1580,7 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
     let x_min = -separation - secondary_bow - separation * 0.06;
     let x_max = back.max(sensor) + separation * 0.08;
     let plot = rect.shrink(10.0);
-    let scale = (plot.width() as f64 / (x_max - x_min))
-        .min(plot.height() as f64 / (2.0 * y_limit));
+    let scale = (plot.width() as f64 / (x_max - x_min)).min(plot.height() as f64 / (2.0 * y_limit));
     let x_mid = (x_min + x_max) / 2.0;
     let to_screen = |x: f64, y: f64| -> egui::Pos2 {
         egui::pos2(
@@ -1046,7 +1630,15 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
     if let Some(lenses) = &lenses {
         for pair in lenses.surfaces.chunks(2) {
             if let [front, rear] = pair {
-                stroke_lens(&painter, &to_screen, front.z_mm, front.curvature, rear.z_mm, rear.curvature, glass);
+                stroke_lens(
+                    &painter,
+                    &to_screen,
+                    front.z_mm,
+                    front.curvature,
+                    rear.z_mm,
+                    rear.curvature,
+                    glass,
+                );
             }
         }
     }
@@ -1061,7 +1653,13 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
         );
         let start = (x_min, y_primary);
         ray(&painter, &to_screen, start, primary_point, incoming);
-        ray(&painter, &to_screen, primary_point, secondary_point, reflected);
+        ray(
+            &painter,
+            &to_screen,
+            primary_point,
+            secondary_point,
+            reflected,
+        );
         let through_lenses = lenses.as_ref().and_then(|lenses| {
             let start = Ray {
                 origin: Vec3::new(0.0, secondary_point.1, secondary_point.0),
@@ -1116,13 +1714,35 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
             &format!("{:.1} mm", sensor - last),
             faint,
         );
-        let first = lenses.as_ref().and_then(|l| l.surfaces.first()).map_or(last, |s| s.z_mm);
-        label(&painter, to_screen((first + last) / 2.0, CLEAR_RADIUS_MM), "flattener", -8.0);
+        let first = lenses
+            .as_ref()
+            .and_then(|l| l.surfaces.first())
+            .map_or(last, |s| s.z_mm);
+        label(
+            &painter,
+            to_screen((first + last) / 2.0, CLEAR_RADIUS_MM),
+            "flattener",
+            -8.0,
+        );
     }
 
-    label(&painter, to_screen(-separation, secondary_radius), "secondary", -8.0);
+    label(
+        &painter,
+        to_screen(-separation, secondary_radius),
+        "secondary",
+        -8.0,
+    );
     label(&painter, to_screen(0.0, radius), "primary", -8.0);
-    label(&painter, focus, if flattener.is_some() { "sensor" } else { "focus" }, 12.0);
+    label(
+        &painter,
+        focus,
+        if flattener.is_some() {
+            "sensor"
+        } else {
+            "focus"
+        },
+        12.0,
+    );
 
     ui.label(
         egui::RichText::new(
@@ -1195,7 +1815,10 @@ fn stroke_lens(
         let y = h - 2.0 * h * k as f64 / steps as f64;
         points.push(to_screen(rear_z + lens_sag(rear_curvature, y), y));
     }
-    painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.6, color)));
+    painter.add(egui::Shape::closed_line(
+        points,
+        egui::Stroke::new(1.6, color),
+    ));
 }
 
 fn ray(
@@ -1249,7 +1872,10 @@ fn dimension(
         stroke,
     );
     painter.line_segment(
-        [right + egui::vec2(0.0, -tick), right + egui::vec2(0.0, tick)],
+        [
+            right + egui::vec2(0.0, -tick),
+            right + egui::vec2(0.0, tick),
+        ],
         stroke,
     );
     painter.text(

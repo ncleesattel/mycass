@@ -6,6 +6,7 @@ license = "MIT"
 
 [dependencies]
 eframe = "0.37.0"
+plop = { path = "../plop-rs", default-features = false }
 rfd = "0.18.0"
 rustfft = "6.4.1"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -4,6 +4,7 @@
 //! or at the plane that gives the smallest RMS spot averaged over the field,
 //! plus a chosen offset.
 
+use crate::figure::PrimaryFigure;
 use crate::flattener::Flattener;
 use crate::optics::Design;
 use crate::star::spread;
@@ -80,6 +81,7 @@ pub fn simulate(
     mis: &Misalignment,
     settings: &SpotSettings,
     flattener: Option<&Flattener>,
+    figure: Option<&PrimaryFigure>,
 ) -> Result<SpotDiagram, String> {
     if !settings.focus_offset_mm.is_finite() {
         return Err("The focus offset must be a number.".to_string());
@@ -93,6 +95,10 @@ pub fn simulate(
         Misalignment::default()
     };
     let system = System::from_design(design, &mis);
+    let system = match figure {
+        Some(sag) => system.with_primary_figure(sag.clone()),
+        None => system,
+    };
     let system = match flattener {
         Some(f) => system.with_flattener(f, settings.wavelength_nm),
         None => system,
@@ -131,12 +137,14 @@ pub fn simulate(
     }
 
     // The summed variance is still a quadratic in z, so its minimum is exact.
-    let centre_only = settings.focus == SensorFocus::Centre
-        && beams.iter().any(|beam| beam.0 == (0.0, 0.0));
+    let centre_only =
+        settings.focus == SensorFocus::Centre && beams.iter().any(|beam| beam.0 == (0.0, 0.0));
     let (cov, var_u) = beams
         .iter()
         .filter(|beam| !centre_only || beam.0 == (0.0, 0.0))
-        .fold((0.0, 0.0), |(c, u), beam| (c + beam.2.cov, u + beam.2.var_u));
+        .fold((0.0, 0.0), |(c, u), beam| {
+            (c + beam.2.cov, u + beam.2.var_u)
+        });
     if var_u < 1e-18 {
         return Err("Could not find a best focus for the field.".to_string());
     }
@@ -282,7 +290,7 @@ impl SignumOrZero for f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optics::{compute, DesignInput, DesignKind, FocalDriver};
+    use crate::optics::{DesignInput, DesignKind, FocalDriver, compute};
 
     fn rc10() -> Design {
         compute(&DesignInput {
@@ -303,7 +311,7 @@ mod tests {
         mis: &Misalignment,
         settings: &SpotSettings,
     ) -> Result<SpotDiagram, String> {
-        super::simulate(design, mis, settings, None)
+        super::simulate(design, mis, settings, None, None)
     }
 
     fn at(diagram: &SpotDiagram, cell: (i32, i32)) -> &FieldSpot {
@@ -312,7 +320,8 @@ mod tests {
 
     #[test]
     fn aligned_rc_has_nine_symmetric_spots() {
-        let diagram = simulate(&rc10(), &Misalignment::default(), &SpotSettings::default()).unwrap();
+        let diagram =
+            simulate(&rc10(), &Misalignment::default(), &SpotSettings::default()).unwrap();
         assert_eq!(diagram.spots.len(), 9);
         assert!(diagram.warning.is_none(), "{:?}", diagram.warning);
         let centre = at(&diagram, (0, 0));
@@ -323,7 +332,10 @@ mod tests {
         }
         let corners = [(1, 1), (-1, 1), (1, -1), (-1, -1)].map(|c| at(&diagram, c).rms_um);
         for rms in corners {
-            assert!(((rms - edges[0]) / edges[0]).abs() < 0.01, "{corners:?} vs {edges:?}");
+            assert!(
+                ((rms - edges[0]) / edges[0]).abs() < 0.01,
+                "{corners:?} vs {edges:?}"
+            );
         }
         // The RC field is curved, so a flat sensor shows growth toward the edge.
         assert!(edges[0] > centre.rms_um);
@@ -353,7 +365,8 @@ mod tests {
 
     #[test]
     fn grid_follows_the_sensor_orientation() {
-        let diagram = simulate(&rc10(), &Misalignment::default(), &SpotSettings::default()).unwrap();
+        let diagram =
+            simulate(&rc10(), &Misalignment::default(), &SpotSettings::default()).unwrap();
         for spot in &diagram.spots {
             let (column, row) = spot.cell;
             assert!(column == 0 || spot.centroid_mm.0.signum() as i32 == column);
@@ -402,20 +415,32 @@ mod tests {
 
     #[test]
     fn flattener_shrinks_the_full_frame_spots() {
-        use crate::flattener::{optimise, FULL_FRAME_HALF_DIAGONAL_MM};
+        use crate::flattener::{FULL_FRAME_HALF_DIAGONAL_MM, optimise};
         let design = rc10();
-        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap().flattener;
+        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM)
+            .unwrap()
+            .flattener;
         let settings = SpotSettings {
             field: FieldExtent::FullFrame,
             focus: SensorFocus::Field,
             ..SpotSettings::default()
         };
         let bare = simulate(&design, &Misalignment::default(), &settings).unwrap();
-        let flat =
-            super::simulate(&design, &Misalignment::default(), &settings, Some(&flattener)).unwrap();
+        let flat = super::simulate(
+            &design,
+            &Misalignment::default(),
+            &settings,
+            Some(&flattener),
+            None,
+        )
+        .unwrap();
         assert_eq!(flat.spots.len(), 9);
         // The RC10 secondary is sized for 0.75°, so the full-frame corners lose light.
-        assert!(bare.warning.as_deref().is_some_and(|w| w.contains("misses the secondary")));
+        assert!(
+            bare.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("misses the secondary"))
+        );
         for cell in [(1, 1), (-1, -1), (1, 0), (0, 1)] {
             let (before, after) = (at(&bare, cell).rms_um, at(&flat, cell).rms_um);
             assert!(after < 0.5 * before, "{cell:?}: {before} -> {after}");
@@ -424,8 +449,14 @@ mod tests {
         for spot in &flat.spots {
             let (column, row) = spot.cell;
             let (x, y) = spot.centroid_mm;
-            assert!(column == 0 && x.abs() < 0.1 || (x.abs() - 18.0).abs() < 0.5, "{x}");
-            assert!(row == 0 && y.abs() < 0.1 || (y.abs() - 12.0).abs() < 0.5, "{y}");
+            assert!(
+                column == 0 && x.abs() < 0.1 || (x.abs() - 18.0).abs() < 0.5,
+                "{x}"
+            );
+            assert!(
+                row == 0 && y.abs() < 0.1 || (y.abs() - 12.0).abs() < 0.5,
+                "{y}"
+            );
             assert!(column == 0 || x.signum() as i32 == column);
             assert!(row == 0 || y.signum() as i32 == -row);
         }
@@ -438,9 +469,9 @@ mod tests {
             ..DesignInput::default()
         })
         .unwrap();
-        let diagram = simulate(&design, &Misalignment::default(), &SpotSettings::default()).unwrap();
+        let diagram =
+            simulate(&design, &Misalignment::default(), &SpotSettings::default()).unwrap();
         assert_eq!(diagram.spots.len(), 1);
         assert_eq!(diagram.spots[0].cell, (0, 0));
     }
 }
-

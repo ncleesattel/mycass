@@ -9,6 +9,7 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
+use crate::figure::PrimaryFigure;
 use crate::flattener::Flattener;
 use crate::lens::LensGroup;
 use crate::optics::Design;
@@ -161,6 +162,9 @@ struct Mirror {
     clear_radius: f64,
     vertex: Vec3,
     rotation: Mat3,
+    /// Extra height on the conic, from the primary cell. The secondary stays
+    /// an ideal conic.
+    figure: Option<PrimaryFigure>,
 }
 
 impl Mirror {
@@ -199,16 +203,74 @@ impl Mirror {
             .min_by(f64::total_cmp)
     }
 
+    /// Geometric sag of the conic at a radial height `h² = x² + y²`.
+    fn conic_sag(&self, h2: f64) -> Option<f64> {
+        let c = 1.0 / self.radius;
+        let inside = 1.0 - (1.0 + self.conic) * c * c * h2;
+        (inside >= 0.0).then(|| c * h2 / (1.0 + inside.sqrt()))
+    }
+
+    /// Hit on the conic plus the cell sag. `t0` is the ideal-conic intersection.
+    fn intersect_figured(
+        &self,
+        p: Vec3,
+        d: Vec3,
+        t0: f64,
+        figure: &PrimaryFigure,
+    ) -> Option<(f64, Vec3, Vec3)> {
+        let mut t = t0;
+        let mut hit = p + d * t;
+        for _ in 0..6 {
+            let h2 = hit.x * hit.x + hit.y * hit.y;
+            let zc = self.conic_sag(h2)?;
+            let (sag, dzdx, dzdy) = figure.sample(hit.x, hit.y);
+            let gap = hit.z - zc - sag;
+            let denom = (1.0 + self.conic) * zc - self.radius;
+            if denom.abs() < 1e-12 {
+                return None;
+            }
+            let dzc_dx = -hit.x / denom;
+            let dzc_dy = -hit.y / denom;
+            let dg = d.z - dzc_dx * d.x - dzc_dy * d.y - dzdx * d.x - dzdy * d.y;
+            if dg.abs() < 1e-14 {
+                return None;
+            }
+            t -= gap / dg;
+            if !t.is_finite() || t <= 1e-9 {
+                return None;
+            }
+            hit = p + d * t;
+            if gap.abs() < 1e-9 {
+                break;
+            }
+        }
+        let h2 = hit.x * hit.x + hit.y * hit.y;
+        let zc = self.conic_sag(h2)?;
+        let (sag, dzdx, dzdy) = figure.sample(hit.x, hit.y);
+        if (hit.z - zc - sag).abs() > 1e-4 {
+            return None;
+        }
+        let denom = (1.0 + self.conic) * zc - self.radius;
+        let normal = Vec3::new(hit.x - dzdx * denom, hit.y - dzdy * denom, denom).normalized();
+        Some((t, hit, normal))
+    }
+
     /// Reflect `ray`, or drop it if it misses the clear aperture.
     fn reflect(&self, ray: &Ray) -> Option<Ray> {
         let p = self.to_local(ray.origin);
         let d = self.rotation.apply_transposed(ray.dir);
-        let t = self.intersect(p, d)?;
-        let hit = p + d * t;
+        let t0 = self.intersect(p, d)?;
+        let (t, hit, normal) = if let Some(figure) = &self.figure {
+            self.intersect_figured(p, d, t0, figure)?
+        } else {
+            let hit = p + d * t0;
+            let normal =
+                Vec3::new(hit.x, hit.y, (1.0 + self.conic) * hit.z - self.radius).normalized();
+            (t0, hit, normal)
+        };
         if hit.x * hit.x + hit.y * hit.y > self.clear_radius * self.clear_radius {
             return None;
         }
-        let normal = Vec3::new(hit.x, hit.y, (1.0 + self.conic) * hit.z - self.radius).normalized();
         let out = d - normal * (2.0 * d.dot(normal));
         Some(Ray {
             origin: self.rotation.apply(hit) + self.vertex,
@@ -250,8 +312,8 @@ impl System {
     pub fn from_design(design: &Design, mis: &Misalignment) -> System {
         let separation = design.mirror_separation_mm;
         let arcmin = std::f64::consts::PI / (180.0 * 60.0);
-        let rotation = Mat3::rot_x(mis.tilt_x_arcmin * arcmin)
-            .then(Mat3::rot_y(mis.tilt_y_arcmin * arcmin));
+        let rotation =
+            Mat3::rot_x(mis.tilt_x_arcmin * arcmin).then(Mat3::rot_y(mis.tilt_y_arcmin * arcmin));
         let primary_rotation = Mat3::rot_x(mis.primary_tilt_x_arcmin * arcmin)
             .then(Mat3::rot_y(mis.primary_tilt_y_arcmin * arcmin));
         let aperture = design.input.primary_diameter_mm / 2.0;
@@ -263,6 +325,7 @@ impl System {
                 clear_radius: aperture,
                 vertex: Vec3::default(),
                 rotation: primary_rotation,
+                figure: None,
             },
             secondary: Mirror {
                 radius: -design.secondary_radius_mm,
@@ -274,6 +337,7 @@ impl System {
                     -separation - mis.despace_mm,
                 ),
                 rotation,
+                figure: None,
             },
             entrance_z: -2.0 * separation - mis.despace_mm.abs() - aperture - 10.0,
             lenses: None,
@@ -294,6 +358,12 @@ impl System {
 
     pub fn with_flattener(self, flattener: &Flattener, wavelength_nm: f64) -> System {
         self.with_lenses(flattener.lens_group(), wavelength_nm)
+    }
+
+    /// Add the primary cell's sag to the ideal conic. The secondary is unchanged.
+    pub fn with_primary_figure(mut self, figure: PrimaryFigure) -> System {
+        self.primary.figure = Some(figure);
+        self
     }
 
     /// The incoming ray through the entrance pupil point, reflected by the
@@ -334,7 +404,13 @@ impl System {
     }
 
     /// The same ray ending on the image plane at `image_z`.
-    pub fn trace(&self, pupil_x: f64, pupil_y: f64, field: (f64, f64), image_z: f64) -> Option<Ray> {
+    pub fn trace(
+        &self,
+        pupil_x: f64,
+        pupil_y: f64,
+        field: (f64, f64),
+        image_z: f64,
+    ) -> Option<Ray> {
         self.trace_to_exit(pupil_x, pupil_y, field)?.at_z(image_z)
     }
 }
@@ -342,7 +418,7 @@ impl System {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optics::{compute, DesignInput, DesignKind, FocalDriver};
+    use crate::optics::{DesignInput, DesignKind, FocalDriver, compute};
 
     fn rc10() -> Design {
         compute(&DesignInput {
@@ -421,8 +497,8 @@ mod tests {
             },
         );
         // A zone just outside the obstruction is close to paraxial here.
-        let shift = axis_crossing(&system, 0.35 * system.aperture_radius_mm)
-            - design.input.back_focal_mm;
+        let shift =
+            axis_crossing(&system, 0.35 * system.aperture_radius_mm) - design.input.back_focal_mm;
         let expected = -(m * m + 1.0) * despace;
         assert!(
             ((shift - expected) / expected).abs() < 0.02,
@@ -456,6 +532,7 @@ mod tests {
                 clear_radius: 100.0,
                 vertex: Vec3::default(),
                 rotation: Mat3::IDENTITY,
+                figure: None,
             };
             for (start, dir) in [(-300.0, 1.0), (300.0, -1.0)] {
                 for height in [0.0, 30.0, 80.0] {
@@ -516,12 +593,41 @@ mod tests {
         let lenses = LensGroup {
             surfaces: vec![plate(200.0, Some(Glass::NBk7)), plate(200.0 + t, None)],
         };
-        let system = System::from_design(&design, &Misalignment::default()).with_lenses(lenses, 550.0);
+        let system =
+            System::from_design(&design, &Misalignment::default()).with_lenses(lenses, 550.0);
         let n = Glass::NBk7.index(550.0);
         let expected = design.input.back_focal_mm + t * (1.0 - 1.0 / n);
         assert!((system.nominal_focus_z_mm - expected).abs() < 1e-9);
         let z = axis_crossing(&system, 0.7 * system.aperture_radius_mm);
-        assert!((z - expected).abs() < 0.01, "focus at {z}, expected {expected}");
-        assert!(system.trace_to_exit(0.7 * system.aperture_radius_mm, 0.0, (0.0, 0.0)).unwrap().origin.z > 200.0);
+        assert!(
+            (z - expected).abs() < 0.01,
+            "focus at {z}, expected {expected}"
+        );
+        assert!(
+            system
+                .trace_to_exit(0.7 * system.aperture_radius_mm, 0.0, (0.0, 0.0))
+                .unwrap()
+                .origin
+                .z
+                > 200.0
+        );
+    }
+
+    #[test]
+    fn a_zero_figure_leaves_the_focus_and_defocus_moves_it() {
+        let design = design(DesignKind::Classical);
+        let ideal = System::from_design(&design, &Misalignment::default());
+        let radius = design.input.primary_diameter_mm / 2.0;
+        let flat = ideal
+            .clone()
+            .with_primary_figure(PrimaryFigure::from_coefficients(radius, vec![0.0]));
+        let height = radius * 0.5;
+        assert!((axis_crossing(&ideal, height) - axis_crossing(&flat, height)).abs() < 1e-6);
+
+        let mut coeff = vec![0.0; crate::figure::NTERMS];
+        coeff[4] = 0.01;
+        let bent = ideal.with_primary_figure(PrimaryFigure::from_coefficients(radius, coeff));
+        let shift = (axis_crossing(&bent, height) - axis_crossing(&flat, height)).abs();
+        assert!(shift > 0.05, "focus moved only {shift} mm");
     }
 }

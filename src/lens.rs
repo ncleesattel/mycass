@@ -50,7 +50,8 @@ impl Surface {
             return None;
         }
         let c = self.curvature;
-        let mut normal = Vec3::new(c * hit.x, c * hit.y, c * (hit.z - self.z_mm) - 1.0).normalized();
+        let mut normal =
+            Vec3::new(c * hit.x, c * hit.y, c * (hit.z - self.z_mm) - 1.0).normalized();
         let mut cos_i = -normal.dot(ray.dir);
         if cos_i < 0.0 {
             normal = -normal;
@@ -74,7 +75,10 @@ impl LensGroup {
     /// Refract a ray in air through every surface, or drop it if it misses
     /// a clear aperture or is totally reflected.
     pub fn trace(&self, ray: Ray, wavelength_nm: f64) -> Option<Ray> {
-        self.trace_path(ray, wavelength_nm)?.last().copied().or(Some(ray))
+        self.trace_path(ray, wavelength_nm)?
+            .last()
+            .copied()
+            .or(Some(ray))
     }
 
     /// The ray as it leaves each surface, in order, for drawing the path.
@@ -153,12 +157,19 @@ mod tests {
     fn flat_plate_shifts_focus_by_t_times_one_minus_inverse_n() {
         let t = 5.0;
         let plate = LensGroup {
-            surfaces: vec![surface(250.0, 0.0, Some(Glass::NBk7)), surface(250.0 + t, 0.0, None)],
+            surfaces: vec![
+                surface(250.0, 0.0, Some(Glass::NBk7)),
+                surface(250.0 + t, 0.0, None),
+            ],
         };
         let n = Glass::NBk7.index(ND);
         let expected = 300.0 + t * (1.0 - 1.0 / n);
         let out = plate.trace(converging(0.05, 200.0, 300.0), ND).unwrap();
-        assert!((crossing(&out) - expected).abs() < 1e-3, "{}", crossing(&out));
+        assert!(
+            (crossing(&out) - expected).abs() < 1e-3,
+            "{}",
+            crossing(&out)
+        );
         let (z, m) = plate.paraxial_image(300.0, ND).unwrap();
         assert!((z - expected).abs() < 1e-9 && (m - 1.0).abs() < 1e-12);
     }
@@ -167,7 +178,10 @@ mod tests {
     fn thick_lens_matches_its_paraxial_focus() {
         let (r1, r2, t) = (100.0, -100.0, 4.0);
         let lens = LensGroup {
-            surfaces: vec![surface(0.0, 1.0 / r1, Some(Glass::NBk7)), surface(t, 1.0 / r2, None)],
+            surfaces: vec![
+                surface(0.0, 1.0 / r1, Some(Glass::NBk7)),
+                surface(t, 1.0 / r2, None),
+            ],
         };
         let n = Glass::NBk7.index(ND);
         let (c1, c2) = (1.0 / r1, 1.0 / r2);
@@ -187,7 +201,10 @@ mod tests {
     #[test]
     fn optical_path_counts_the_glass_index() {
         let plate = LensGroup {
-            surfaces: vec![surface(10.0, 0.0, Some(Glass::NSf6)), surface(15.0, 0.0, None)],
+            surfaces: vec![
+                surface(10.0, 0.0, Some(Glass::NSf6)),
+                surface(15.0, 0.0, None),
+            ],
         };
         let ray = Ray {
             origin: Vec3::new(0.0, 0.0, 0.0),
@@ -205,7 +222,10 @@ mod tests {
     #[test]
     fn rays_outside_the_clear_aperture_or_totally_reflected_are_dropped() {
         let lens = LensGroup {
-            surfaces: vec![surface(0.0, 0.0, Some(Glass::NSf6)), surface(5.0, 0.0, None)],
+            surfaces: vec![
+                surface(0.0, 0.0, Some(Glass::NSf6)),
+                surface(5.0, 0.0, None),
+            ],
         };
         let outside = Ray {
             origin: Vec3::new(31.0, 0.0, -1.0),

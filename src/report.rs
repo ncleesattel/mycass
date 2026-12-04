@@ -256,7 +256,11 @@ fn oslo_lenses(design: &Design, flattener: Option<&Flattener>) -> (String, f64, 
     let thickness = [z[1] - z[0], z[2] - z[1], z[3] - z[2], sensor];
     let mut text = String::new();
     for k in 0..4 {
-        let radius = if f.radii_mm[k].is_finite() { f.radii_mm[k] } else { 0.0 };
+        let radius = if f.radii_mm[k].is_finite() {
+            f.radii_mm[k]
+        } else {
+            0.0
+        };
         let medium = match glass[k] {
             Some(g) => format!("GLA SCHOTT {}", g.name()),
             None => "AIR".to_string(),
@@ -352,7 +356,7 @@ DLRS 3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optics::{compute, DesignInput};
+    use crate::optics::{DesignInput, compute};
 
     #[test]
     fn report_and_oslo_match_the_published_classical() {

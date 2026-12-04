@@ -67,6 +67,10 @@ The screenshot at the top shows the geometric view with the secondary tilted 4�
 - Focus on the centre star or on the best average over the field, plus a focus offset.
 - Optionally applies the collimation errors from the Collimation tab.
 
+### Primary cell
+
+The left-hand panel describes the primary blank and its flotation cell. Diameter and conic depth come from the prescription. The plop plate model then solves the gravitational sag of that blank. **Cell sag**, also on the toolbar, adds that sag to the ideal primary for the collimation images, the diffraction point-spread function and the spot diagrams. Switch it off to see the perfect conic again. Best focus removes the cell's change of curvature; what remains is the figure the cell did not correct.
+
 <img src="docs/screenshots/spots-design.png" width="880" alt="Spot diagram over the design field circle, showing the astigmatism of the Ritchey-Chrétien">
 
 ### Field flattener (TSRCFlat3-like)
@@ -166,6 +170,7 @@ When a `.len` file is opened, mycass picks the design whose conics match best an
 | Module | Purpose |
 |---|---|
 | `src/optics.rs` | paraxial two-mirror formulas and third-order (Seidel) report |
+| `src/cell.rs`, `src/figure.rs` | primary cell sag from plop, fitted as Zernike polynomials |
 | `src/trace.rs` | exact ray trace through misaligned conic mirrors, with optical path length |
 | `src/lens.rs`, `src/glass.rs` | spherical refracting surfaces, Snell's law, Sellmeier glass catalogue |
 | `src/flattener.rs` | flattener model and Levenberg–Marquardt optimiser |
@@ -184,7 +189,7 @@ cargo test --release
 
 - The `.len` import only understands the two-mirror layout. Files that contain lenses can't be imported.
 - The flattener isn't saved with the design. Optimise it again after opening a file.
-- The simulations don't model spider vanes, seeing, tube currents, mirror figure errors or camera tilt.
+- The simulations don't model spider vanes, seeing, tube currents or camera tilt. The only mirror figure is the primary cell sag, and only while Cell sag is on.
 - The design report uses third-order theory. The images and spot diagrams come from real ray traces.
 
 ## License
