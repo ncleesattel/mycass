@@ -27,6 +27,7 @@ enum Tab {
     Prescription,
     Collimation,
     Spots,
+    Cell,
 }
 
 /// The last star simulation and the inputs it was made from.
@@ -124,6 +125,8 @@ pub struct MyCass {
     spot_job: Option<SpotJob>,
     cell_solve: Option<CellSolve>,
     pdf_job: Option<PdfJob>,
+    /// Residual sag picture for the current primary figure: figure, hole radius, texture, scale nm.
+    sag_map: Option<(PrimaryFigure, f64, egui::TextureHandle, f64)>,
 }
 
 impl MyCass {
@@ -161,6 +164,7 @@ impl MyCass {
             spot_job: None,
             cell_solve: None,
             pdf_job: None,
+            sag_map: None,
         }
     }
 
@@ -436,8 +440,9 @@ impl MyCass {
         ui.label(egui::RichText::new("Spider").strong());
         ui.label(
             egui::RichText::new(
-                "Four vanes in a cross hold the secondary. Each vane stops the light that hits it, \
-                 which puts spikes on the diffraction image and removes those rays from the spots.",
+                "Four vanes hold the secondary on the diagonals, clear of the horizontal and \
+                 vertical. Each vane stops the light that hits it, which puts diagonal spikes \
+                 on the diffraction image and removes those rays from the spots.",
             )
             .weak()
             .small(),
@@ -909,6 +914,7 @@ impl MyCass {
             ui.selectable_value(&mut self.tab, Tab::Prescription, "Prescription");
             ui.selectable_value(&mut self.tab, Tab::Collimation, "Collimation");
             ui.selectable_value(&mut self.tab, Tab::Spots, "Spot diagram");
+            ui.selectable_value(&mut self.tab, Tab::Cell, "plop");
             ui.separator();
             ui.add_enabled(
                 self.flattener.is_some(),
@@ -924,7 +930,8 @@ impl MyCass {
             (Tab::Prescription, _) => self.prescription_panel(ui, design),
             (Tab::Collimation, Ok(design)) => self.collimation_panel(ui, design),
             (Tab::Spots, Ok(design)) => self.spot_panel(ui, design),
-            (Tab::Collimation | Tab::Spots, Err(error)) => {
+            (Tab::Cell, Ok(design)) => self.cell_panel(ui, design),
+            (Tab::Collimation | Tab::Spots | Tab::Cell, Err(error)) => {
                 ui.label(
                     egui::RichText::new(error.to_string())
                         .color(ui.visuals().warn_fg_color)
@@ -1271,7 +1278,7 @@ impl MyCass {
         }
         ui.label(
             egui::RichText::new(format!(
-                "Spider vanes are on, each {thickness_mm:.2} mm wide, along x and y."
+                "Spider vanes are on, each {thickness_mm:.2} mm wide, on the diagonals."
             ))
             .weak()
             .small(),
@@ -1551,6 +1558,117 @@ impl MyCass {
         );
     }
 
+    fn cell_panel(&mut self, ui: &mut egui::Ui, design: &Design) {
+        ui.label(egui::RichText::new("Primary cell").strong());
+        ui.label(
+            egui::RichText::new(
+                "plop's gravitational sag of this blank on the cell in the left-hand panel. \
+                 The map is the surface after piston, tilt and defocus are removed.",
+            )
+            .weak()
+            .small(),
+        );
+        if self.cell_solve.is_some() && self.cell_cache.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Solving the primary cell…");
+            });
+            return;
+        }
+        let figure = match self.cell_cache.as_ref().map(|(_, result)| result) {
+            Some(Ok(figure)) => figure.clone(),
+            Some(Err(error)) => {
+                ui.label(
+                    egui::RichText::new(error)
+                        .color(ui.visuals().warn_fg_color)
+                        .size(16.0),
+                );
+                return;
+            }
+            None => {
+                ui.label("The cell sag is not ready yet.");
+                return;
+            }
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{:<22} {:>8} {:>8}\n\
+                 {:<22} {:>8.1} {:>8.1} nm\n\
+                 {:<22} {:>8.1} {:>8.1} nm\n\
+                 {:<22} {:>8.3} λ at 550 nm\n\
+                 {:<22} {:>8.2} nm RMS",
+                "",
+                "RMS",
+                "PV",
+                "Fixed focus",
+                figure.rms_nm,
+                figure.pv_nm,
+                "After refocus",
+                figure.rms_refocus_nm,
+                figure.pv_refocus_nm,
+                "After refocus",
+                figure.rms_refocus_nm / 550.0,
+                "Zernike fit residual",
+                figure.fit_residual_nm,
+            ))
+            .monospace(),
+        );
+        let hole_mm = if self.cell.perforated {
+            design.secondary_min_diameter_mm / 2.0
+        } else {
+            0.0
+        };
+        let (texture, scale_nm) = self.sag_texture(ui.ctx(), &figure, hole_mm);
+        let side = ui
+            .available_width()
+            .min(ui.available_height() - 80.0)
+            .clamp(220.0, 520.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        let radius_mm = design.input.primary_diameter_mm / 2.0;
+        let layout = self.cell.cell.layout(radius_mm / 1000.0);
+        let painter = ui.painter_at(rect);
+        let pad = egui::Stroke::new(1.5, egui::Color32::from_rgb(236, 232, 220));
+        for support in &layout.pads {
+            let x_mm = support.pos[0] * 1000.0;
+            let y_mm = support.pos[1] * 1000.0;
+            let centre = rect.center()
+                + egui::vec2(
+                    (x_mm / radius_mm) as f32 * rect.width() * 0.5,
+                    -(y_mm / radius_mm) as f32 * rect.height() * 0.5,
+                );
+            painter.circle_stroke(centre, 5.0, pad);
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "Amber is high, blue is low, scale ±{scale_nm:.1} nm. The circles are the support pads."
+            ))
+            .weak()
+            .small(),
+        );
+    }
+
+    fn sag_texture(
+        &mut self,
+        ctx: &egui::Context,
+        figure: &PrimaryFigure,
+        hole_mm: f64,
+    ) -> (egui::TextureHandle, f64) {
+        if let Some((cached, cached_hole, texture, scale_nm)) = &self.sag_map {
+            if cached == figure && (cached_hole - hole_mm).abs() < 1e-6 {
+                return (texture.clone(), *scale_nm);
+            }
+        }
+        let (texture, scale_nm) = render_sag(ctx, figure, hole_mm);
+        self.sag_map = Some((figure.clone(), hole_mm, texture.clone(), scale_nm));
+        (texture, scale_nm)
+    }
+
     fn prescription_panel(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
         let diagram_height = 300.0;
         let report_height = (ui.available_height() - diagram_height - 8.0).max(120.0);
@@ -1699,12 +1817,13 @@ impl MyCass {
     fn cached_stars(
         &self,
         design: &Design,
+        settings: StarSettings,
         flattener: Option<&Flattener>,
         figure: Option<&PrimaryFigure>,
     ) -> Option<StarResult> {
         let cache = self.star_cache.as_ref()?;
         let same = cache.input == design.input
-            && cache.settings == self.star
+            && cache.settings == settings
             && cache.flattener.as_ref() == flattener
             && cache.figure.as_ref() == figure
             && cache.spider_mm == self.spider_mm();
@@ -1727,62 +1846,115 @@ impl MyCass {
         same.then(|| cache.result.as_ref().ok().cloned()).flatten()
     }
 
-    fn pdf_preamble(&self) -> String {
+    fn session_text(&self) -> String {
         let mis = &self.star.mis;
-        let model = match self.star.model {
-            ImageModel::Geometric => "Geometric ray trace",
-            ImageModel::Diffraction => "Diffraction",
-        };
         let field = match self.spot.field {
-            FieldExtent::Design => "the design field",
-            FieldExtent::FullFrame => "a full-frame sensor",
-            FieldExtent::ApsC => "an APS-C sensor",
+            FieldExtent::Design => "design field",
+            FieldExtent::FullFrame => "full frame, 36 × 24 mm",
+            FieldExtent::ApsC => "APS-C, 23.6 × 15.6 mm",
         };
-        let mut lines = vec![
-            format!(
-                "Collimation: secondary decenter {:+.3} / {:+.3} mm, despace {:+.3} mm, secondary tilt {:+.2} / {:+.2} arcmin, primary tilt {:+.2} / {:+.2} arcmin.",
-                mis.decenter_x_mm,
-                mis.decenter_y_mm,
-                mis.despace_mm,
-                mis.tilt_x_arcmin,
-                mis.tilt_y_arcmin,
-                mis.primary_tilt_x_arcmin,
-                mis.primary_tilt_y_arcmin
-            ),
-            format!(
-                "Star field {:+.2} / {:+.2} arcmin. Focuser ±{:.2} mm. {model} at {:.0} nm.",
-                self.star.field_arcmin.0,
-                self.star.field_arcmin.1,
-                self.star.defocus_mm.abs(),
-                self.star.wavelength_nm
-            ),
-            format!("Spot diagram over {field}."),
-        ];
+        let focus = match self.spot.focus {
+            SensorFocus::Centre => "centre star",
+            SensorFocus::Field => "best over the field",
+        };
+        let mut lines = Vec::new();
+        lines.push("Collimation".to_string());
+        lines.push(session_row(
+            "Secondary decenter x",
+            format!("{:+.3} mm", mis.decenter_x_mm),
+        ));
+        lines.push(session_row(
+            "Secondary decenter y",
+            format!("{:+.3} mm", mis.decenter_y_mm),
+        ));
+        lines.push(session_row(
+            "Secondary despace",
+            format!("{:+.3} mm", mis.despace_mm),
+        ));
+        lines.push(session_row(
+            "Secondary tilt x",
+            format!("{:+.2} arcmin", mis.tilt_x_arcmin),
+        ));
+        lines.push(session_row(
+            "Secondary tilt y",
+            format!("{:+.2} arcmin", mis.tilt_y_arcmin),
+        ));
+        lines.push(session_row(
+            "Primary tilt x",
+            format!("{:+.2} arcmin", mis.primary_tilt_x_arcmin),
+        ));
+        lines.push(session_row(
+            "Primary tilt y",
+            format!("{:+.2} arcmin", mis.primary_tilt_y_arcmin),
+        ));
+        lines.push(String::new());
+        lines.push("Star test".to_string());
+        lines.push(session_row(
+            "Field x",
+            format!("{:+.2} arcmin", self.star.field_arcmin.0),
+        ));
+        lines.push(session_row(
+            "Field y",
+            format!("{:+.2} arcmin", self.star.field_arcmin.1),
+        ));
+        lines.push(session_row(
+            "Focuser travel",
+            format!("±{:.2} mm", self.star.defocus_mm.abs()),
+        ));
+        lines.push(session_row(
+            "Wavelength",
+            format!("{:.0} nm", self.star.wavelength_nm),
+        ));
+        lines.push(String::new());
+        lines.push("Spider".to_string());
         if self.spider_on {
-            lines.push(format!(
-                "Spider vanes {:.2} mm, four vanes along x and y.",
-                self.spider_mm()
-            ));
-        }
-        if let Some((_, report)) = &self.flattener {
-            lines.push(format!(
-                "Flattener last lens to sensor {:.2} mm (optimised {:.2} mm).",
-                self.sensor_distance_mm, report.flattener.back_focus_mm
+            lines.push(session_row(
+                "Vanes",
+                format!("{:.2} mm, on the diagonals", self.spider_mm()),
             ));
         } else {
-            lines.push(
-                "No flattener has been optimised, so there is no flattener comparison.".to_string(),
-            );
+            lines.push(session_row("Vanes", "off".to_string()));
         }
+        lines.push(String::new());
+        lines.push("Spot diagram".to_string());
+        lines.push(session_row("Field", field.to_string()));
+        lines.push(session_row("Sensor focus", focus.to_string()));
+        lines.push(session_row(
+            "Collimation errors",
+            if self.spot.apply_misalignment {
+                "applied"
+            } else {
+                "off"
+            }
+            .to_string(),
+        ));
+        lines.push(session_row(
+            "Wavelength",
+            format!("{:.0} nm", self.spot.wavelength_nm),
+        ));
+        lines.push(String::new());
+        lines.push("Flattener".to_string());
+        if let Some((_, report)) = &self.flattener {
+            lines.push(session_row(
+                "Last lens to sensor",
+                format!("{:.2} mm", self.sensor_distance_mm),
+            ));
+            lines.push(session_row(
+                "Optimised distance",
+                format!("{:.2} mm", report.flattener.back_focus_mm),
+            ));
+        } else {
+            lines.push(session_row("State", "not optimised".to_string()));
+        }
+        lines.push(String::new());
+        lines.push("Cell sag".to_string());
         match self.cell_cache.as_ref().map(|(_, result)| result) {
-            Some(Ok(figure)) => lines.push(format!(
-                "Cell sag {:.1} nm RMS after refocus. The sections compare the ideal primary with this sag.",
-                figure.rms_refocus_nm
+            Some(Ok(figure)) => lines.push(session_row(
+                "After refocus",
+                format!("{:.1} nm RMS", figure.rms_refocus_nm),
             )),
-            Some(Err(error)) => lines.push(format!("Cell sag failed: {error}")),
-            None => lines.push(
-                "Cell sag is not solved yet, so there is no cell comparison.".to_string(),
-            ),
+            Some(Err(error)) => lines.push(session_row("State", error.clone())),
+            None => lines.push(session_row("State", "not solved".to_string())),
         }
         lines.join("\n")
     }
@@ -1800,12 +1972,23 @@ impl MyCass {
             title: String,
             flattener: Option<Flattener>,
             figure: Option<PrimaryFigure>,
-            stars: Option<StarResult>,
+            geometric: Option<StarResult>,
+            diffraction: Option<StarResult>,
             spots: Option<SpotDiagram>,
         }
+        let mut geometric = self.star;
+        geometric.model = ImageModel::Geometric;
+        let mut diffraction = self.star;
+        diffraction.model = ImageModel::Diffraction;
         let one = |title: &str, flattener: Option<Flattener>, figure: Option<PrimaryFigure>| Case {
             title: title.to_string(),
-            stars: self.cached_stars(design, flattener.as_ref(), figure.as_ref()),
+            geometric: self.cached_stars(design, geometric, flattener.as_ref(), figure.as_ref()),
+            diffraction: self.cached_stars(
+                design,
+                diffraction,
+                flattener.as_ref(),
+                figure.as_ref(),
+            ),
             spots: self.cached_spots(design, flattener.as_ref(), figure.as_ref()),
             flattener,
             figure,
@@ -1823,33 +2006,42 @@ impl MyCass {
             cases.push(one("Flattener and cell sag", flat, figure));
         }
         let prescription = report::report(design);
-        let preamble = self.pdf_preamble();
+        let session = self.session_text();
         let design = design.clone();
-        let star_settings = self.star;
         let spot_settings = self.spot;
+        let mis = self.star.mis;
         let spider_mm = self.spider_mm();
+        let travel_mm = self.star.defocus_mm;
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
+            let trace = |settings: StarSettings,
+                         cached: Option<StarResult>,
+                         flattener: &Option<Flattener>,
+                         figure: &Option<PrimaryFigure>| {
+                match cached {
+                    Some(result) => Ok(stars_from(result)),
+                    None => star::simulate(
+                        &design,
+                        &settings,
+                        flattener.as_ref(),
+                        figure.as_ref(),
+                        spider_mm,
+                        &Stop::none(),
+                    )
+                    .map(stars_from),
+                }
+            };
             let views: Vec<pdf::Comparison> = cases
                 .into_iter()
                 .map(|case| {
-                    let stars = match case.stars {
-                        Some(result) => Ok(stars_from(&star_settings, result)),
-                        None => star::simulate(
-                            &design,
-                            &star_settings,
-                            case.flattener.as_ref(),
-                            case.figure.as_ref(),
-                            spider_mm,
-                            &Stop::none(),
-                        )
-                        .map(|result| stars_from(&star_settings, result)),
-                    };
+                    let geometric = trace(geometric, case.geometric, &case.flattener, &case.figure);
+                    let diffraction =
+                        trace(diffraction, case.diffraction, &case.flattener, &case.figure);
                     let spots = match case.spots {
                         Some(diagram) => Ok(diagram),
                         None => spot::simulate(
                             &design,
-                            &star_settings.mis,
+                            &mis,
                             &spot_settings,
                             case.flattener.as_ref(),
                             case.figure.as_ref(),
@@ -1859,12 +2051,14 @@ impl MyCass {
                     };
                     pdf::Comparison {
                         title: case.title,
-                        stars,
+                        travel_mm,
+                        geometric,
+                        diffraction,
                         spots,
                     }
                 })
                 .collect();
-            let _ = sender.send(pdf::write(&path, &prescription, &preamble, &views));
+            let _ = sender.send(pdf::write(&path, &prescription, &session, &views));
         });
         self.pdf_job = Some(PdfJob { rx: receiver });
         self.status = "Writing the report… tracing each comparison.".to_string();
@@ -1935,16 +2129,19 @@ impl eframe::App for MyCass {
     }
 }
 
-fn stars_from(settings: &StarSettings, result: StarResult) -> pdf::Stars {
-    pdf::Stars {
+fn stars_from(result: StarResult) -> pdf::StarSet {
+    pdf::StarSet {
         intra: result.intra,
         focus: result.focus,
         extra: result.extra,
-        travel_mm: settings.defocus_mm,
         focus_shift_mm: result.focus_shift_mm,
         pointing_arcsec: result.pointing_shift_arcsec,
         rms_um: result.rms_spot_um,
     }
+}
+
+fn session_row(label: &str, value: String) -> String {
+    format!("{label:<28} {value}")
 }
 
 fn length_row(ui: &mut egui::Ui, label: &str, value: &mut f64) -> bool {
@@ -2041,6 +2238,66 @@ fn flattener_table(report: &FlattenerReport, spacing_offset_mm: f64) -> String {
         rms(&report.rms_um_after)
     ));
     lines.join("\n")
+}
+
+fn render_sag(
+    ctx: &egui::Context,
+    figure: &PrimaryFigure,
+    hole_mm: f64,
+) -> (egui::TextureHandle, f64) {
+    let n = 181;
+    let radius = figure.radius_mm.max(1.0);
+    let mut height = vec![None; n * n];
+    let mut scale = 1.0_f64;
+    for row in 0..n {
+        let y = radius * (1.0 - 2.0 * (row as f64 + 0.5) / n as f64);
+        for col in 0..n {
+            let x = radius * (-1.0 + 2.0 * (col as f64 + 0.5) / n as f64);
+            let r = x.hypot(y);
+            if r > radius || r < hole_mm {
+                continue;
+            }
+            let nm = figure.residual_mm(x, y) * 1.0e6;
+            scale = scale.max(nm.abs());
+            height[row * n + col] = Some(nm);
+        }
+    }
+    let pixels: Vec<egui::Color32> = height
+        .into_iter()
+        .map(|nm| match nm {
+            Some(nm) => sag_color(nm / scale),
+            None => egui::Color32::from_rgb(24, 24, 28),
+        })
+        .collect();
+    let texture = ctx.load_texture(
+        "cell-sag",
+        egui::ColorImage {
+            size: [n, n],
+            source_size: egui::vec2(n as f32, n as f32),
+            pixels,
+        },
+        egui::TextureOptions::LINEAR,
+    );
+    (texture, scale)
+}
+
+fn sag_color(t: f64) -> egui::Color32 {
+    let t = t.clamp(-1.0, 1.0);
+    if t >= 0.0 {
+        let u = t as f32;
+        egui::Color32::from_rgb(
+            (46.0 + 190.0 * u) as u8,
+            (48.0 + 100.0 * u) as u8,
+            (54.0 * (1.0 - u)) as u8,
+        )
+    } else {
+        let u = -t as f32;
+        egui::Color32::from_rgb(
+            (46.0 * (1.0 - u)) as u8,
+            (48.0 + 90.0 * u) as u8,
+            (54.0 + 160.0 * u) as u8,
+        )
+    }
 }
 
 fn star_texture(ctx: &egui::Context, name: &str, image: &StarImage) -> egui::TextureHandle {
@@ -2318,11 +2575,12 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
         let vane = egui::Color32::from_rgb(176, 180, 188);
         let width = ((spider_mm * scale) as f32).max(1.5);
         let stroke = egui::Stroke::new(width, vane);
+        let along = std::f64::consts::FRAC_1_SQRT_2;
         for sign in [-1.0, 1.0] {
             painter.line_segment(
                 [
-                    to_screen(-separation, sign * secondary_radius),
-                    to_screen(-separation, sign * radius),
+                    to_screen(-separation, sign * secondary_radius * along),
+                    to_screen(-separation, sign * radius * along),
                 ],
                 stroke,
             );

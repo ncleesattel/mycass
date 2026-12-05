@@ -13,11 +13,11 @@ use flate2::write::ZlibEncoder;
 use crate::spot::SpotDiagram;
 use crate::star::StarImage;
 
-pub struct Stars {
+#[derive(Clone)]
+pub struct StarSet {
     pub intra: StarImage,
     pub focus: StarImage,
     pub extra: StarImage,
-    pub travel_mm: f64,
     pub focus_shift_mm: f64,
     pub pointing_arcsec: f64,
     pub rms_um: f64,
@@ -25,14 +25,16 @@ pub struct Stars {
 
 pub struct Comparison {
     pub title: String,
-    pub stars: Result<Stars, String>,
+    pub travel_mm: f64,
+    pub geometric: Result<StarSet, String>,
+    pub diffraction: Result<StarSet, String>,
     pub spots: Result<SpotDiagram, String>,
 }
 
 pub fn write(
     path: &Path,
     prescription: &str,
-    preamble: &str,
+    session: &str,
     views: &[Comparison],
 ) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!(
@@ -45,7 +47,7 @@ pub fn write(
     ));
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("Could not prepare the report: {error}"))?;
-    let result = write_in(&dir, path, prescription, preamble, views);
+    let result = write_in(&dir, path, prescription, session, views);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -54,15 +56,15 @@ fn write_in(
     dir: &Path,
     path: &Path,
     prescription: &str,
-    preamble: &str,
+    session: &str,
     views: &[Comparison],
 ) -> Result<(), String> {
     std::fs::write(dir.join("prescription.txt"), prescription)
         .map_err(|error| format!("Could not prepare the report: {error}"))?;
+    std::fs::write(dir.join("session.txt"), session)
+        .map_err(|error| format!("Could not prepare the report: {error}"))?;
     let mut typ = String::new();
     typ.push_str(TEMPLATE);
-    typ.push_str(&prose(preamble));
-    typ.push('\n');
     for (index, view) in views.iter().enumerate() {
         typ.push_str(&view_markup(dir, index, view)?);
     }
@@ -72,89 +74,163 @@ fn write_in(
     compile(&source, path)
 }
 
-const TEMPLATE: &str = r#"#set page(paper: "a4", margin: 16mm)
-#set text(size: 10.5pt)
-#set par(justify: false, leading: 0.65em)
+const TEMPLATE: &str = r#"#set page(paper: "a4", margin: 12mm)
+#set text(size: 10pt)
+#set par(justify: false, leading: 0.55em)
 #set heading(numbering: none)
 
-#let frame(path, caption) = align(center)[
-  #image(path, width: 100%)
-  #v(3pt)
-  #text(size: 8pt, fill: luma(70))[#caption]
+#let sheet(body) = block(
+  width: 100%,
+  fill: luma(248),
+  inset: 8pt,
+  radius: 3pt,
+  stroke: 0.4pt + luma(210),
+  body,
+)
+#let frame(path, caption) = box(width: 34mm)[
+  #align(center)[
+    #image(path, width: 100%)
+    #v(1pt)
+    #text(size: 6.5pt, fill: luma(70))[#caption]
+  ]
+]
+#let band(title, frames) = [
+  #text(size: 9pt, weight: "bold")[#title]
+  #v(1mm)
+  #grid(columns: (34mm, 34mm, 34mm), gutter: 3mm, ..frames)
+  #v(1.5mm)
 ]
 
 #align(center)[
-  #text(size: 20pt, weight: "bold")[mycass]
+  #text(size: 18pt, weight: "bold")[mycass]
   #v(1pt)
-  #text(size: 11pt, fill: luma(90))[Optical report]
+  #text(size: 10pt, fill: luma(90))[Optical report]
 ]
 
-#v(8pt)
+#v(6pt)
 = Prescription
-#block(
-  width: 100%,
-  fill: luma(248),
-  inset: 10pt,
-  radius: 3pt,
-  stroke: 0.4pt + luma(210),
-)[
-  #text(size: 8.5pt, font: "Libertinus Serif")[#raw(read("prescription.txt"), block: true)]
-]
+#sheet[#text(size: 8pt)[#raw(read("prescription.txt"), block: true)]]
 
 #v(4pt)
+= Collimation and spots
+#sheet[#text(size: 8pt)[#raw(read("session.txt"), block: true)]]
 "#;
 
 fn view_markup(dir: &Path, index: usize, view: &Comparison) -> Result<String, String> {
-    let mut out = format!("== {}\n\n", escape(&view.title));
-    match &view.stars {
-        Ok(stars) => {
-            out.push_str(&format!(
-                "{}\n\n",
-                prose(&format!(
-                    "Best focus shift {:+.4} mm. Pointing correction {:.2} arcsec. RMS spot at best focus {:.2} µm.",
-                    stars.focus_shift_mm, stars.pointing_arcsec, stars.rms_um
-                ))
-            ));
-            let travel = stars.travel_mm.abs();
-            let frames = [
-                (
-                    "intra",
-                    &stars.intra,
-                    format!("intra-focal  −{travel:.2} mm"),
-                ),
-                ("focus", &stars.focus, "best focus".to_string()),
-                (
-                    "extra",
-                    &stars.extra,
-                    format!("extra-focal  +{travel:.2} mm"),
-                ),
-            ];
-            out.push_str("#grid(columns: (1fr, 1fr, 1fr), gutter: 8pt,\n");
-            for (name, image, caption) in frames {
-                let file = format!("star-{index}-{name}.png");
-                std::fs::write(dir.join(&file), star_png(image)?)
-                    .map_err(|error| format!("Could not prepare the report: {error}"))?;
-                out.push_str(&format!("  frame(\"{file}\", [{}]),\n", escape(&caption)));
-            }
-            out.push_str(")\n\n");
-        }
-        Err(error) => {
-            out.push_str(&format!(
-                "#text(fill: rgb(\"#9a3412\"))[{}]\n\n",
-                escape(error)
-            ));
-        }
-    }
-    out.push_str("=== Spot diagram\n\n");
+    let notes = view_notes(view);
+    let notes_file = format!("view-{index}.txt");
+    std::fs::write(dir.join(&notes_file), notes)
+        .map_err(|error| format!("Could not prepare the report: {error}"))?;
+    let mut out = format!(
+        "#pagebreak()\n#block(breakable: false)[\n#text(size: 13pt, weight: \"bold\")[{}]\n#v(2mm)\n#sheet[#text(size: 8pt)[#raw(read(\"{notes_file}\"), block: true)]]\n#v(2mm)\n",
+        escape(&view.title)
+    );
+    out.push_str(&star_band(
+        dir,
+        index,
+        "geo",
+        "Geometric ray trace",
+        &view.geometric,
+        view.travel_mm,
+    )?);
+    out.push_str(&star_band(
+        dir,
+        index,
+        "dif",
+        "Diffraction",
+        &view.diffraction,
+        view.travel_mm,
+    )?);
+    out.push_str("#text(size: 9pt, weight: \"bold\")[Spot diagram]\n#v(1mm)\n");
     match &view.spots {
         Ok(diagram) => out.push_str(&spot_markup(dir, index, diagram)?),
         Err(error) => out.push_str(&format!(
-            "#text(fill: rgb(\"#9a3412\"))[{}]\n\n",
+            "#text(fill: rgb(\"#9a3412\"))[{}]\n",
             escape(error)
         )),
     }
-    out.push_str("#v(6pt)\n");
+    out.push_str("]\n");
     Ok(out)
+}
+
+fn view_notes(view: &Comparison) -> String {
+    let mut out = String::new();
+    push_row(
+        &mut out,
+        "Focuser travel",
+        format!("±{:.2} mm", view.travel_mm.abs()),
+    );
+    match &view.geometric {
+        Ok(stars) => star_rows(&mut out, "Geometric", stars),
+        Err(error) => push_row(&mut out, "Geometric", error.clone()),
+    }
+    match &view.diffraction {
+        Ok(stars) => star_rows(&mut out, "Diffraction", stars),
+        Err(error) => push_row(&mut out, "Diffraction", error.clone()),
+    }
+    out
+}
+
+fn star_rows(out: &mut String, name: &str, stars: &StarSet) {
+    push_row(
+        out,
+        &format!("{name} focus shift"),
+        format!("{:+.4} mm", stars.focus_shift_mm),
+    );
+    push_row(
+        out,
+        &format!("{name} pointing"),
+        format!("{:.2} arcsec", stars.pointing_arcsec),
+    );
+    push_row(
+        out,
+        &format!("{name} RMS spot"),
+        format!("{:.2} µm", stars.rms_um),
+    );
+}
+
+fn push_row(out: &mut String, label: &str, value: String) {
+    out.push_str(&format!("{label:<28} {value}\n"));
+}
+
+fn star_band(
+    dir: &Path,
+    index: usize,
+    prefix: &str,
+    title: &str,
+    stars: &Result<StarSet, String>,
+    travel_mm: f64,
+) -> Result<String, String> {
+    let Ok(stars) = stars else {
+        let Err(error) = stars else { unreachable!() };
+        return Ok(format!(
+            "#text(size: 9pt, weight: \"bold\")[{}]\n#text(fill: rgb(\"#9a3412\"))[{}]\n#v(1.5mm)\n",
+            escape(title),
+            escape(error)
+        ));
+    };
+    let travel = travel_mm.abs();
+    let frames = [
+        (
+            "intra",
+            &stars.intra,
+            format!("intra-focal  −{travel:.2} mm"),
+        ),
+        ("focus", &stars.focus, "best focus".to_string()),
+        (
+            "extra",
+            &stars.extra,
+            format!("extra-focal  +{travel:.2} mm"),
+        ),
+    ];
+    let mut items = String::new();
+    for (name, image, caption) in frames {
+        let file = format!("star-{index}-{prefix}-{name}.png");
+        std::fs::write(dir.join(&file), star_png(image)?)
+            .map_err(|error| format!("Could not prepare the report: {error}"))?;
+        items.push_str(&format!("frame(\"{file}\", [{}]), ", escape(&caption)));
+    }
+    Ok(format!("#band([{title}], ({items}))\n"))
 }
 
 fn spot_markup(dir: &Path, index: usize, diagram: &SpotDiagram) -> Result<String, String> {
@@ -167,9 +243,14 @@ fn spot_markup(dir: &Path, index: usize, diagram: &SpotDiagram) -> Result<String
         .max(1.0);
     let mut cells: Vec<_> = diagram.spots.iter().collect();
     cells.sort_by_key(|spot| (spot.cell.1, spot.cell.0));
-    let mut out = format!("#grid(columns: {columns}, gutter: 6pt,\n");
+    let cell_mm = if columns == 1 { 36.0 } else { 30.0 };
+    let columns_spec = if columns == 1 {
+        "36mm".to_string()
+    } else {
+        "30mm, 30mm, 30mm".to_string()
+    };
+    let mut out = format!("#grid(columns: ({columns_spec}), gutter: 2mm,\n");
     let mut scale_fraction = 0.2;
-    let cell_mm = if columns == 1 { 160.0 } else { 52.0 };
     for (cell_index, spot) in cells.iter().enumerate() {
         let (png, fraction) = cell_png(
             spot.points_um.as_slice(),
@@ -186,7 +267,7 @@ fn spot_markup(dir: &Path, index: usize, diagram: &SpotDiagram) -> Result<String
             spot.field_arcmin.0, spot.field_arcmin.1, spot.rms_um, spot.geo_um
         );
         out.push_str(&format!(
-            "  align(center)[\n    #image(\"{file}\", width: 100%)\n    #v(2pt)\n    #text(size: 7.5pt)[{}]\n  ],\n",
+            "  align(center)[\n    #image(\"{file}\", width: 100%)\n    #v(1pt)\n    #text(size: 6pt)[{}]\n  ],\n",
             escape(&caption)
         ));
     }
@@ -201,18 +282,6 @@ fn spot_markup(dir: &Path, index: usize, diagram: &SpotDiagram) -> Result<String
         out.push_str(&format!("\n#text(size: 9pt)[{}]\n", escape(warning)));
     }
     Ok(out)
-}
-
-fn prose(text: &str) -> String {
-    let mut out = String::from("#text(size: 9.5pt)[\n");
-    for (i, line) in text.lines().enumerate() {
-        if i > 0 {
-            out.push_str(" \\\n");
-        }
-        out.push_str(&escape(line));
-    }
-    out.push_str("\n]\n");
-    out
 }
 
 fn escape(text: &str) -> String {
@@ -426,11 +495,10 @@ mod tests {
             pixel_um: 1.0,
             intensity: vec![0.0, 1.0, 0.25, 0.5],
         };
-        let stars = Stars {
+        let stars = StarSet {
             intra: image.clone(),
             focus: image.clone(),
             extra: image,
-            travel_mm: 1.0,
             focus_shift_mm: 0.1,
             pointing_arcsec: 2.0,
             rms_um: 3.0,
@@ -460,7 +528,9 @@ mod tests {
             "Collimation at 550 nm.",
             &[Comparison {
                 title: "Ideal mirrors".to_string(),
-                stars: Ok(stars),
+                travel_mm: 1.0,
+                geometric: Ok(stars.clone()),
+                diffraction: Ok(stars),
                 spots: Ok(spots),
             }],
         )
@@ -470,6 +540,10 @@ mod tests {
         assert!(saved.contains("Ritchey-Chrétien"));
         assert!(source.contains("Ideal mirrors"));
         assert!(source.contains("frame("));
+        assert!(source.contains("#pagebreak()"));
+        let notes = std::fs::read_to_string(dir.join("view-0.txt")).unwrap();
+        assert!(notes.contains("Geometric focus shift"));
+        assert!(notes.contains("Diffraction focus shift"));
         let bytes = std::fs::read(&pdf).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
         let _ = std::fs::remove_dir_all(&dir);

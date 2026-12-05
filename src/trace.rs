@@ -380,10 +380,12 @@ impl System {
         }
     }
 
-    /// Four vanes in a cross, centred on the secondary, square to the tube axis.
+    /// Four vanes in a diagonal cross, centred on the secondary.
     ///
     /// They sit in the incoming beam and remove any ray that meets a vane.
-    /// The cross moves with the secondary's decenter, since the vanes hold it.
+    /// The cross is at 45° to the tube axes, so the horizontal and vertical
+    /// lines stay clear. It moves with the secondary's decenter, since the
+    /// vanes hold it.
     pub fn with_spider(mut self, thickness_mm: f64) -> System {
         self.spider_mm = thickness_mm.max(0.0);
         self
@@ -420,9 +422,12 @@ impl System {
         }
         let x = ray.origin.x + ray.dir.x * t;
         let y = ray.origin.y + ray.dir.y * t;
-        let dx = (x - self.secondary.vertex.x).abs();
-        let dy = (y - self.secondary.vertex.y).abs();
-        dx <= half || dy <= half
+        let dx = x - self.secondary.vertex.x;
+        let dy = y - self.secondary.vertex.y;
+        // Distance to the diagonals y = x and y = −x through the secondary.
+        let to_diagonal = (dx - dy).abs() * std::f64::consts::FRAC_1_SQRT_2;
+        let to_other = (dx + dy).abs() * std::f64::consts::FRAC_1_SQRT_2;
+        to_diagonal <= half || to_other <= half
     }
 
     /// Put `lenses` in the converging beam behind the secondary. The lenses
@@ -711,17 +716,23 @@ mod tests {
     }
 
     #[test]
-    fn spider_vanes_block_the_cross_and_move_with_the_secondary() {
+    fn spider_vanes_block_the_diagonals_and_move_with_the_secondary() {
         let design = design(DesignKind::Classical);
         let open = System::from_design(&design, &Misalignment::default());
         let spider = open.clone().with_spider(1.0);
         let height = design.input.primary_diameter_mm * 0.35;
         assert!(open.trace_to_exit(height, 0.0, (0.0, 0.0)).is_some());
-        assert!(spider.trace_to_exit(height, 0.0, (0.0, 0.0)).is_none());
-        assert!(spider.trace_to_exit(0.0, height, (0.0, 0.0)).is_none());
-        assert!(spider.trace_to_exit(height, height, (0.0, 0.0)).is_some());
-        // Just beside a 1 mm vane.
-        assert!(spider.trace_to_exit(height, 0.6, (0.0, 0.0)).is_some());
+        // The horizontal and vertical lines stay open.
+        assert!(spider.trace_to_exit(height, 0.0, (0.0, 0.0)).is_some());
+        assert!(spider.trace_to_exit(0.0, height, (0.0, 0.0)).is_some());
+        assert!(spider.trace_to_exit(height, height, (0.0, 0.0)).is_none());
+        // 0.6 mm off the diagonal, past a 1 mm vane.
+        let offset = 0.6 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            spider
+                .trace_to_exit(height + offset, height - offset, (0.0, 0.0))
+                .is_some()
+        );
 
         let shifted = System::from_design(
             &design,
@@ -731,7 +742,11 @@ mod tests {
             },
         )
         .with_spider(1.0);
-        assert!(shifted.trace_to_exit(4.0, height, (0.0, 0.0)).is_none());
+        assert!(
+            shifted
+                .trace_to_exit(4.0 + 20.0, 20.0, (0.0, 0.0))
+                .is_none()
+        );
         assert!(shifted.trace_to_exit(0.0, height, (0.0, 0.0)).is_some());
     }
 }

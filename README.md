@@ -54,7 +54,7 @@ It runs offline. All lengths are in millimetres.
   - mirror spacing Δz
 - Three views side by side: intra-focal, best focus and extra-focal, with a crosshair at the sensor centre and a µm scale bar.
 - **Geometric** mode, from an exact ray trace through the conic mirrors, or **Diffraction** mode, from an FFT of the traced wavefront that shows Fresnel rings and the Airy pattern.
-- Four spider vanes, each 0.5 to 2.5 mm thick, block the incoming beam. Diffraction then shows the spikes.
+- Four spider vanes, each 0.5 to 2.5 mm thick, sit on the diagonals so the horizontal and vertical lines stay clear. Diffraction then shows the spikes along those diagonals.
 - Readouts: focus shift, pointing shift, how far the secondary's shadow is off-centre in the donut, and RMS spot size. Warnings appear when light misses the secondary.
 - An off-axis star position shows the field astigmatism of an RC.
 
@@ -92,7 +92,8 @@ The full-frame sensor without and with the optimised flattener. The corner stars
 - **Save / Open**: the whole session as JSON: the telescope, collimation, spot settings, flattener, primary cell and spider. Older files that contain only the telescope still open.
 - **Open OSLO `.len`**: reads two-mirror lens files as written by mycass and by Heiner Otterstedt's myCassegrain. ISO-8859-1 files and Windows line endings are accepted.
 - **Export OSLO lens**: writes a `.len` file, including the flattener lenses with their glass names when the flattener is on.
-- **Export PDF**: writes a Typst report with the prescription, the collimation images and the spot diagram. When a flattener or a cell sag is available, the report repeats those views with and without each of them. The `typst` command has to be on `PATH`.
+- **Export PDF**: writes a Typst report. The prescription and the collimation settings share the opening pages. Each later page is one case (ideal mirrors, flattener, cell sag, or both) with the geometric star images, the diffraction images and the spot diagram. The `typst` command has to be on `PATH`.
+- **plop**: a view of the primary cell sag after piston, tilt and defocus are removed, with the support pads drawn on the map.
 - **Copy report**: puts the text prescription on the clipboard.
 
 Star images and spot diagrams are traced on background threads, so the window stays responsive while a diffraction image is running. Changing the setup cancels the trace that is already in flight.

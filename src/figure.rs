@@ -174,6 +174,29 @@ impl PrimaryFigure {
         (z, dx, dy)
     }
 
+    /// Height in millimetres after piston, tilt and defocus are removed.
+    pub fn residual_mm(&self, x_mm: f64, y_mm: f64) -> f64 {
+        let (z, _, _) = self.sample(x_mm, y_mm);
+        let radius = self.radius_mm;
+        if !(radius > 0.0) {
+            return 0.0;
+        }
+        let r = x_mm.hypot(y_mm);
+        let rho = (r / radius).min(1.25);
+        let theta = if r < 1e-9 { 0.0 } else { y_mm.atan2(x_mm) };
+        let mut removed = 0.0;
+        for (n, m) in [(0, 0), (1, -1), (1, 1), (2, 0)] {
+            let c = self.coeff[index(n, m)];
+            if c == 0.0 {
+                continue;
+            }
+            let (radial, _) = radial(n, m.unsigned_abs(), rho);
+            let (ang, _) = angular(m, theta);
+            removed += c * norm(n, m) * radial * ang;
+        }
+        z - removed
+    }
+
     fn sample_centre(&self) -> (f64, f64, f64) {
         let radius = self.radius_mm;
         let mut z = 0.0;
