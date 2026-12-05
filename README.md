@@ -10,13 +10,15 @@
 
 ---
 
-mycass is a native desktop program written in Rust with [egui](https://github.com/emilk/egui). It computes the prescription of a Classical, Ritchey-Chrétien, Dall-Kirkham or Pressman-Camichel telescope. It then traces real rays through the mirrors to show:
+mycass is a native desktop program written in Rust with [egui](https://github.com/emilk/egui). It computes the prescription of a Classical, Ritchey-Chrétien, Dall-Kirkham or Pressman-Camichel telescope, then traces real rays through the mirrors, the spider, an optional flattener and the sag of the primary cell. From that it shows:
 
-- intra- and extra-focal star images (the collimation "donuts") for any misalignment of the primary and secondary;
-- spot diagrams across the field on a flat sensor;
-- the effect of an automatically optimised two-lens field flattener for a full-frame camera.
+- intra- and extra-focal star images (the collimation "donuts"), as a geometric ray trace or as a diffraction image;
+- spot diagrams across the design field, a full-frame sensor or an APS-C sensor;
+- the effect of an automatically optimised two-lens field flattener;
+- the primary's gravitational sag, from the plop plate model, drawn as a map and added to the ray trace when you ask for it;
+- a PDF report of the prescription and of each of those cases.
 
-It runs offline. All lengths are in millimetres.
+The heavy traces run on background threads, so the window stays usable while a diffraction image or a report is being built. Changing the setup cancels the trace already in flight. It runs offline. All lengths are in millimetres.
 
 <p align="center">
   <img src="docs/screenshots/collimation.png" width="880" alt="Collimation tab: intra-focal, best-focus and extra-focal star images of a 250 mm f/8 Ritchey-Chrétien with a 4 arcmin secondary tilt">
@@ -68,11 +70,17 @@ The screenshot at the top shows the geometric view with the secondary tilted 4�
 - Focus on the centre star or on the best average over the field, plus a focus offset.
 - Optionally applies the collimation errors from the Collimation tab.
 
+Over the design field of this Ritchey-Chrétien the centre star is essentially an Airy disk (0.07 µm RMS) and the edge stars are about 13.5 µm RMS of astigmatism:
+
+<img src="docs/screenshots/spots-design.png" width="880" alt="Spot diagram over the design field circle, showing the astigmatism of the Ritchey-Chrétien">
+
 ### Primary cell
 
 The left-hand panel describes the primary blank and its flotation cell. Diameter and conic depth come from the prescription. The plop plate model then solves the gravitational sag of that blank. **Cell sag**, also on the toolbar, adds that sag to the ideal primary for the collimation images, the diffraction point-spread function and the spot diagrams. Switch it off to see the perfect conic again. Best focus removes the cell's change of curvature; what remains is the figure the cell did not correct.
 
-<img src="docs/screenshots/spots-design.png" width="880" alt="Spot diagram over the design field circle, showing the astigmatism of the Ritchey-Chrétien">
+The **plop** tab draws that residual: piston, tilt and defocus are taken out, amber is high, blue is low, and the circles are the support pads. The default cell is three points at the zenith. For this 250 mm blank the map is about ±116 nm, and about 51 nm RMS remains after refocus.
+
+<img src="docs/screenshots/plop.png" width="880" alt="plop tab: residual sag of the primary after piston, tilt and defocus are removed, with the three support pads">
 
 ### Field flattener (TSRCFlat3-like)
 - One click optimises a 1.0× two-lens, air-spaced flattener for the current design. It searches every pair from a catalogue of 8 Schott glasses using damped least squares over F, d and C light.
@@ -82,7 +90,7 @@ The left-hand panel describes the primary blank and its flotation cell. Diameter
 
 > The real TSRCFlat3 prescription is not published. The flattener in mycass is a plausible design of the same kind, not a copy of the commercial product.
 
-The full-frame sensor without and with the optimised flattener. The corner stars shrink from 36 µm to 2.5 µm RMS. Note the different scale bars (50 µm and 10 µm):
+The full-frame sensor without and with the optimised flattener. The corner stars shrink from 36.3 µm to 2.5 µm RMS. Note the different scale bars (50 µm and 10 µm):
 
 | Without flattener | With flattener |
 |---|---|
@@ -92,11 +100,8 @@ The full-frame sensor without and with the optimised flattener. The corner stars
 - **Save / Open**: the whole session as JSON: the telescope, collimation, spot settings, flattener, primary cell and spider. Older files that contain only the telescope still open.
 - **Open OSLO `.len`**: reads two-mirror lens files as written by mycass and by Heiner Otterstedt's myCassegrain. ISO-8859-1 files and Windows line endings are accepted.
 - **Export OSLO lens**: writes a `.len` file, including the flattener lenses with their glass names when the flattener is on.
-- **Export PDF**: writes a Typst report. The prescription and the collimation settings share the opening pages. Each later page is one case (ideal mirrors, flattener, cell sag, or both) with the geometric star images, the diffraction images and the spot diagram. The `typst` command has to be on `PATH`.
-- **plop**: a view of the primary cell sag after piston, tilt and defocus are removed, with the support pads drawn on the map.
+- **Export PDF**: writes a Typst report. The opening pages hold the prescription and the session (collimation, spots, flattener distance, cell) in the same aligned rows. Each later page is one case that actually exists for this setup: ideal mirrors, then the flattener, cell sag, or both. A page keeps its title, the numbers, the geometric star images, the diffraction images and the spot diagram together, scaled to fit. The `typst` command has to be on `PATH` (`TYPST` can name a different binary).
 - **Copy report**: puts the text prescription on the clipboard.
-
-Star images and spot diagrams are traced on background threads, so the window stays responsive while a diffraction image is running. Changing the setup cancels the trace that is already in flight.
 
 ## Installation
 
@@ -109,7 +114,7 @@ chmod +x mycass-x86_64.AppImage
 ./mycass-x86_64.AppImage
 ```
 
-The AppImage needs glibc 2.39 or newer (Ubuntu 24.04, Linux Mint 22, Fedora 40 or later) and FUSE 2 (`libfuse2` / `libfuse2t64`).
+The AppImage needs glibc 2.39 or newer (Ubuntu 24.04, Linux Mint 22, Fedora 40 or later) and FUSE 2 (`libfuse2` / `libfuse2t64`). It is one binary and already includes the primary-cell model. Exporting a PDF also needs the [`typst`](https://github.com/typst/typst) command installed on the machine.
 
 ### From source
 
@@ -152,6 +157,10 @@ A typical collimation session:
 
 ### JSON format
 
+**Save** writes a session, version 1. The telescope sits under `design`. Beside it the file keeps `collimation`, `spots`, `flattener` and `flattener_on`, `spacing_offset_mm`, `sensor_distance_mm`, `cell` and `cell_on`, `spider_on`, `spider_thickness_mm`, `field_driver` (`full_field` or `secondary_diameter`) and `secondary_diameter_mm`.
+
+A file saved by an older mycass is only the telescope, and still opens:
+
 ```json
 {
   "kind": "ritchey_chretien",
@@ -182,6 +191,8 @@ When a `.len` file is opened, mycass picks the design whose conics match best an
 | `src/star.rs` | best-focus search, re-pointing, geometric images and FFT diffraction PSF |
 | `src/spot.rs` | spot diagrams over the field |
 | `src/oslo.rs`, `src/report.rs` | `.len` import / export and the text report |
+| `src/setup.rs` | save and load of a full session, including older design-only files |
+| `src/pdf.rs` | the Typst report: one page per comparison case |
 | `src/app.rs` | the egui user interface |
 
 Run the test suite with:
@@ -192,9 +203,9 @@ cargo test --release
 
 ## Limits
 
-- The `.len` import only understands the two-mirror layout. Files that contain lenses can't be imported.
-- The flattener isn't saved with the design. Optimise it again after opening a file.
-- The simulations don't model seeing, tube currents or camera tilt. The spider is four straight vanes. The only mirror figure is the primary cell sag, and only while Cell sag is on.
+- The `.len` import only understands the two-mirror layout. Files that contain lenses can't be imported. Export writes the flattener lenses when the flattener is on. A session JSON file keeps the flattener, the cell and the collimation.
+- **Export PDF** shells out to `typst`. Without that command on `PATH`, the rest of the program still runs.
+- The simulations don't model seeing, tube currents or camera tilt. The spider is four straight vanes on the diagonals. The only mirror figure is the primary cell sag, and only while Cell sag is on.
 - The design report uses third-order theory. The images and spot diagrams come from real ray traces.
 
 ## License
