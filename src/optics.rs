@@ -47,6 +47,15 @@ pub enum FocalDriver {
     Magnification,
 }
 
+/// Full field and secondary diameter describe the same choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldDriver {
+    #[default]
+    FullField,
+    SecondaryDiameter,
+}
+
 /// The numbers the user types. System focal length and magnification describe
 /// the same choice: [`FocalDriver`] says which one wins when they disagree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +111,7 @@ pub enum DesignError {
     BackFocusInFront,
     BackFocusTooLong,
     SecondaryTooLarge { secondary_mm: f64, primary_mm: f64 },
+    SecondaryTooSmall { secondary_mm: f64, beam_mm: f64 },
     Figure,
 }
 
@@ -131,6 +141,13 @@ impl std::fmt::Display for DesignError {
             } => write!(
                 f,
                 "The secondary needed for this field is {secondary_mm:.1} mm across, which is larger than the {primary_mm:.1} mm primary."
+            ),
+            DesignError::SecondaryTooSmall {
+                secondary_mm,
+                beam_mm,
+            } => write!(
+                f,
+                "A {secondary_mm:.1} mm secondary is smaller than the {beam_mm:.1} mm axial beam."
             ),
             DesignError::Figure => {
                 write!(
@@ -229,10 +246,22 @@ fn sagitta(radius: f64, conic: f64, height: f64) -> Option<f64> {
     Some(c * height * height / (1.0 + inside.sqrt()))
 }
 
-pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
+/// Mirror spacing and the axial secondary, before the field is applied.
+struct Beam {
+    diameter: f64,
+    f1: f64,
+    magnification: f64,
+    system_fl: f64,
+    eta: f64,
+    separation_ratio: f64,
+    prime_focus_ratio: f64,
+    separation: f64,
+    secondary_min: f64,
+}
+
+fn beam(input: &DesignInput) -> Result<Beam, DesignError> {
     let diameter = input.primary_diameter_mm;
     let f1 = input.primary_focal_length_mm;
-    let field = input.full_field_deg;
     let back = input.back_focal_mm;
 
     if !diameter.is_finite() || diameter <= 0.0 {
@@ -240,9 +269,6 @@ pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
     }
     if !f1.is_finite() || f1 <= 0.0 {
         return Err(DesignError::PrimaryFocalLength);
-    }
-    if !field.is_finite() || !(0.0..=60.0).contains(&field) {
-        return Err(DesignError::FieldAngle);
     }
     if !back.is_finite() {
         return Err(DesignError::BackFocusTooLong);
@@ -279,6 +305,86 @@ pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
         return Err(DesignError::BackFocusTooLong);
     }
 
+    let to_prime = prime_focus_ratio * f1;
+    let separation = separation_ratio * f1;
+    Ok(Beam {
+        diameter,
+        f1,
+        magnification,
+        system_fl,
+        eta,
+        separation_ratio,
+        prime_focus_ratio,
+        separation,
+        secondary_min: diameter * to_prime / f1,
+    })
+}
+
+fn illuminated_secondary(beam: &Beam, full_field_deg: f64) -> Result<f64, DesignError> {
+    if !full_field_deg.is_finite() || !(0.0..=60.0).contains(&full_field_deg) {
+        return Err(DesignError::FieldAngle);
+    }
+    let image = 2.0 * beam.system_fl * (full_field_deg / 2.0).to_radians().tan();
+    let secondary = beam.secondary_min + beam.separation * image / beam.system_fl;
+    if !secondary.is_finite() || secondary <= 0.0 {
+        return Err(DesignError::Figure);
+    }
+    if secondary >= beam.diameter {
+        return Err(DesignError::SecondaryTooLarge {
+            secondary_mm: secondary,
+            primary_mm: beam.diameter,
+        });
+    }
+    Ok(secondary)
+}
+
+/// Secondary diameter that fully illuminates `input.full_field_deg`.
+pub fn secondary_for_field(input: &DesignInput) -> Result<f64, DesignError> {
+    illuminated_secondary(&beam(input)?, input.full_field_deg)
+}
+
+/// Full field, in degrees, that a secondary of this diameter can cover.
+pub fn field_for_secondary(input: &DesignInput, secondary_mm: f64) -> Result<f64, DesignError> {
+    let beam = beam(input)?;
+    if !secondary_mm.is_finite() || secondary_mm <= 0.0 {
+        return Err(DesignError::Figure);
+    }
+    if secondary_mm >= beam.diameter {
+        return Err(DesignError::SecondaryTooLarge {
+            secondary_mm,
+            primary_mm: beam.diameter,
+        });
+    }
+    if secondary_mm + 1e-4 < beam.secondary_min {
+        return Err(DesignError::SecondaryTooSmall {
+            secondary_mm,
+            beam_mm: beam.secondary_min,
+        });
+    }
+    let image = (secondary_mm - beam.secondary_min).max(0.0) * beam.system_fl / beam.separation;
+    let field = 2.0 * (image / (2.0 * beam.system_fl)).atan().to_degrees();
+    if field > 60.0 {
+        return Err(DesignError::FieldAngle);
+    }
+    Ok(field)
+}
+
+pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
+    let beam = beam(input)?;
+    let field = input.full_field_deg;
+    let secondary_diameter = illuminated_secondary(&beam, field)?;
+    let Beam {
+        diameter,
+        f1,
+        magnification,
+        system_fl,
+        eta,
+        separation_ratio,
+        prime_focus_ratio,
+        separation: _,
+        secondary_min,
+    } = beam;
+
     let (primary_conic, secondary_conic) = conics(input.kind, magnification, eta)?;
     let alpha = ((magnification + 1.0) / (magnification - 1.0)).powi(2);
     let (coma, astigmatism) = schwarzschild(
@@ -295,19 +401,8 @@ pub fn compute(input: &DesignInput) -> Result<Design, DesignError> {
     let primary_radius = 2.0 * f1;
     let secondary_radius = 2.0 * to_prime * magnification / (magnification - 1.0);
 
-    let secondary_min = diameter * to_prime / f1;
     let semi_rad = (field / 2.0).to_radians();
     let image_diameter = 2.0 * system_fl * semi_rad.tan();
-    let secondary_diameter = secondary_min + separation * image_diameter / system_fl;
-    if !secondary_diameter.is_finite() || secondary_diameter <= 0.0 {
-        return Err(DesignError::Figure);
-    }
-    if secondary_diameter >= diameter {
-        return Err(DesignError::SecondaryTooLarge {
-            secondary_mm: secondary_diameter,
-            primary_mm: diameter,
-        });
-    }
 
     let primary_sagitta =
         sagitta(primary_radius, primary_conic, diameter / 2.0).ok_or(DesignError::Figure)?;
@@ -495,6 +590,11 @@ mod tests {
         close(design.max_eyepiece_mm, 7.5, 1e-9);
         // The older program printed half of this depth.
         assert!(design.secondary_sagitta_mm > 0.74 && design.secondary_sagitta_mm < 0.76);
+
+        let secondary = secondary_for_field(&design.input).unwrap();
+        close(secondary, design.secondary_diameter_mm, 1e-9);
+        let field = field_for_secondary(&design.input, secondary).unwrap();
+        close(field, design.input.full_field_deg, 1e-9);
     }
 
     #[test]

@@ -186,6 +186,8 @@ struct Problem<'a> {
     glasses: [Glass; 2],
     /// Paraxial focus of the mirrors alone.
     mirror_focus_z: f64,
+    /// Last lens vertex to the sensor.
+    sensor_distance_mm: f64,
 }
 
 struct Evaluation {
@@ -264,7 +266,7 @@ impl Problem<'_> {
 
         // Penalties in µm of RMS spot each.
         let weight = (residuals.len() as f64 / 2.0).sqrt();
-        residuals.push(weight * (t - TARGET_BACK_FOCUS_MM) / 2.0);
+        residuals.push(weight * (t - self.sensor_distance_mm) / 2.0);
         let magnification = group
             .paraxial_image(self.mirror_focus_z, D_LINE_NM)
             .map_or(10.0, |(_, m)| m);
@@ -382,7 +384,12 @@ fn solve(mut a: [[f64; 8]; 8], mut b: [f64; 8]) -> Option<[f64; 8]> {
 }
 
 /// Thin-lens start: a zero-power pair whose Petzval sum cancels the mirrors'.
-fn starting_point(design: &Design, glasses: [Glass; 2], sign: f64) -> Vars {
+fn starting_point(
+    design: &Design,
+    glasses: [Glass; 2],
+    sign: f64,
+    sensor_distance_mm: f64,
+) -> Vars {
     let n = glasses.map(|g| g.index(D_LINE_NM));
     let petzval = design.petzval_radius_mm.map_or(0.0, |r| 1.0 / r.abs());
     let contrast = (1.0 / n[0] - 1.0 / n[1]).abs().max(1e-6);
@@ -403,7 +410,7 @@ fn starting_point(design: &Design, glasses: [Glass; 2], sign: f64) -> Vars {
     let flattener = to_flattener(glasses, &x, 0.0);
     x[6] = (MIN_GAP_MM + 1.0 + flattener.gap_mm - flattener.edge_gap_mm()).max(1.0);
     project(&mut x);
-    x[7] = design.input.back_focal_mm - TARGET_BACK_FOCUS_MM - (x[4] + x[5] + x[6]);
+    x[7] = design.input.back_focal_mm - sensor_distance_mm - (x[4] + x[5] + x[6]);
     x
 }
 
@@ -425,13 +432,20 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     })
 }
 
-pub fn optimise(design: &Design, half_diagonal_mm: f64) -> Result<FlattenerReport, String> {
+pub fn optimise(
+    design: &Design,
+    half_diagonal_mm: f64,
+    sensor_distance_mm: f64,
+) -> Result<FlattenerReport, String> {
     if !half_diagonal_mm.is_finite() || half_diagonal_mm <= 0.0 {
         return Err("The sensor size must be positive.".to_string());
     }
-    if design.input.back_focal_mm < TARGET_BACK_FOCUS_MM + 30.0 {
+    if !sensor_distance_mm.is_finite() || sensor_distance_mm < 15.0 {
+        return Err("The last lens needs at least 15 mm in front of the sensor.".to_string());
+    }
+    if design.input.back_focal_mm < sensor_distance_mm + 30.0 {
         return Err(format!(
-            "The back focus is too short for a flattener {TARGET_BACK_FOCUS_MM:.0} mm in front of the sensor."
+            "The back focus is too short for a flattener {sensor_distance_mm:.0} mm in front of the sensor."
         ));
     }
     let coarse = field_beams(design, half_diagonal_mm, 5, 11);
@@ -456,8 +470,12 @@ pub fn optimise(design: &Design, half_diagonal_mm: f64) -> Result<FlattenerRepor
             beams: &coarse,
             glasses,
             mirror_focus_z,
+            sensor_distance_mm,
         };
-        problem.minimise(starting_point(design, glasses, sign), 40)
+        problem.minimise(
+            starting_point(design, glasses, sign, sensor_distance_mm),
+            40,
+        )
     });
     let mut ranked: Vec<usize> = (0..starts.len())
         .filter(|&i| coarse_results[i].1.is_finite())
@@ -478,6 +496,7 @@ pub fn optimise(design: &Design, half_diagonal_mm: f64) -> Result<FlattenerRepor
             beams: &fine,
             glasses: starts[i].0,
             mirror_focus_z,
+            sensor_distance_mm,
         };
         let (x, cost) = problem.minimise(coarse_results[i].0, 150);
         let back = problem.evaluate(&x).back_focus_mm;
@@ -605,7 +624,7 @@ mod tests {
     fn optimised_flattener_flattens_a_full_frame_on_rc10() {
         let design = rc10();
         let started = std::time::Instant::now();
-        let report = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap();
+        let report = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM, TARGET_BACK_FOCUS_MM).unwrap();
         eprintln!("optimised in {:?}: {report:#?}", started.elapsed());
         let f = report.flattener;
         assert!(
@@ -639,7 +658,7 @@ mod tests {
             report.rms_um_after[0]
         );
 
-        let again = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM).unwrap();
+        let again = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM, TARGET_BACK_FOCUS_MM).unwrap();
         assert_eq!(again, report);
     }
 }

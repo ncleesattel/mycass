@@ -36,7 +36,7 @@ It runs offline. All lengths are in millimetres.
   | Dall-Kirkham | ellipse | sphere |
   | Pressman-Camichel | sphere | oblate ellipsoid |
 
-- You enter the primary diameter, primary focal length, back focus, full field, and either the system focal length or the secondary magnification. Change one of the last two and the other follows.
+- You enter the primary diameter, primary focal length, back focus, and either the system focal length or the secondary magnification. Change one of a linked pair and the other follows. Full field and secondary diameter are linked the same way: give the secondary's diameter and the field is the angle that secondary can cover.
 - A live report covering:
   - radii, conic constants and sagitta
   - mirror spacing, secondary size and obstruction
@@ -76,9 +76,9 @@ The left-hand panel describes the primary blank and its flotation cell. Diameter
 
 ### Field flattener (TSRCFlat3-like)
 - One click optimises a 1.0× two-lens, air-spaced flattener for the current design. It searches every pair from a catalogue of 8 Schott glasses using damped least squares over F, d and C light.
-- It is constrained to realistic edge thicknesses, a 26 mm clear radius and about 80 mm from the rear lens to the sensor.
+- It is constrained to realistic edge thicknesses, a 26 mm clear radius and the last-lens-to-sensor distance you enter (80 mm by default).
 - It shows the prescription and the RMS spot sizes with and without the flattener at the centre, 0.7 field and corner.
-- A shared **Flattener on** switch makes every view trace through the lenses. A ±5 mm spacing offset shows how sensitive the correction is to back focus.
+- A shared **Flattener on** switch makes every view trace through the lenses. **Last lens to sensor** is the distance the optimiser designs for. Changing it afterwards moves the lenses and refocuses the sensor.
 
 > The real TSRCFlat3 prescription is not published. The flattener in mycass is a plausible design of the same kind, not a copy of the commercial product.
 
@@ -92,7 +92,7 @@ The full-frame sensor without and with the optimised flattener. The corner stars
 - **Save / Open**: the whole session as JSON: the telescope, collimation, spot settings, flattener, primary cell and spider. Older files that contain only the telescope still open.
 - **Open OSLO `.len`**: reads two-mirror lens files as written by mycass and by Heiner Otterstedt's myCassegrain. ISO-8859-1 files and Windows line endings are accepted.
 - **Export OSLO lens**: writes a `.len` file, including the flattener lenses with their glass names when the flattener is on.
-- **Export PDF**: writes a report with the prescription, the optical performance and pictures of the intra-focal, focused and extra-focal star.
+- **Export PDF**: writes a Typst report with the prescription, the collimation images and the spot diagram. When a flattener or a cell sag is available, the report repeats those views with and without each of them. The `typst` command has to be on `PATH`.
 - **Copy report**: puts the text prescription on the clipboard.
 
 Star images and spot diagrams are traced on background threads, so the window stays responsive while a diffraction image is running. Changing the setup cancels the trace that is already in flight.

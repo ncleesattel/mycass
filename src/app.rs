@@ -13,7 +13,7 @@ use crate::figure::PrimaryFigure;
 use crate::flattener::{
     self, CLEAR_RADIUS_MM, FULL_FRAME_HALF_DIAGONAL_MM, Flattener, FlattenerReport,
 };
-use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FocalDriver};
+use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FieldDriver, FocalDriver};
 use crate::oslo;
 use crate::pdf;
 use crate::report;
@@ -101,7 +101,7 @@ pub struct MyCass {
     /// The optimised flattener and the telescope inputs it was made for.
     flattener: Option<(DesignInput, FlattenerReport)>,
     flattener_on: bool,
-    flattener_job: Option<mpsc::Receiver<(DesignInput, Result<FlattenerReport, String>)>>,
+    flattener_job: Option<mpsc::Receiver<(DesignInput, f64, Result<FlattenerReport, String>)>>,
     flattener_error: Option<String>,
     spacing_offset_mm: f64,
     cell: CellSetup,
@@ -114,6 +114,12 @@ pub struct MyCass {
     spider_on: bool,
     /// Width of each vane, millimetres, from 0.5 to 2.5.
     spider_thickness_mm: f64,
+    field_driver: FieldDriver,
+    /// Illuminated secondary. Drives the full field when that radio is selected.
+    secondary_diameter_mm: f64,
+    /// Last flattener lens to the sensor.
+    sensor_distance_mm: f64,
+    field_error: Option<String>,
     star_job: Option<StarJob>,
     spot_job: Option<SpotJob>,
     cell_solve: Option<CellSolve>,
@@ -123,8 +129,10 @@ pub struct MyCass {
 impl MyCass {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let input = DesignInput::default();
+        let secondary_diameter_mm = optics::secondary_for_field(&input).unwrap_or(60.0);
         Self {
-            input: DesignInput::default(),
+            input,
             status: String::new(),
             copied_at: None,
             tab: Tab::Prescription,
@@ -145,6 +153,10 @@ impl MyCass {
             cell_note: None,
             spider_on: true,
             spider_thickness_mm: 1.0,
+            field_driver: FieldDriver::FullField,
+            secondary_diameter_mm,
+            sensor_distance_mm: flattener::TARGET_BACK_FOCUS_MM,
+            field_error: None,
             star_job: None,
             spot_job: None,
             cell_solve: None,
@@ -169,6 +181,44 @@ impl MyCass {
         } else {
             0.0
         }
+    }
+
+    /// Keep full field and secondary diameter on the same telescope.
+    fn reconcile_field(&mut self) {
+        self.field_error = None;
+        match self.field_driver {
+            FieldDriver::FullField => match optics::secondary_for_field(&self.input) {
+                Ok(diameter) => self.secondary_diameter_mm = diameter,
+                Err(error) => self.field_error = Some(error.to_string()),
+            },
+            FieldDriver::SecondaryDiameter => {
+                match optics::field_for_secondary(&self.input, self.secondary_diameter_mm) {
+                    Ok(field) => self.input.full_field_deg = field,
+                    Err(error) => self.field_error = Some(error.to_string()),
+                }
+            }
+        }
+    }
+
+    fn apply_sensor_spacing(&mut self) {
+        if let Some((_, report)) = &self.flattener {
+            self.spacing_offset_mm = self.sensor_distance_mm - report.flattener.back_focus_mm;
+        }
+    }
+
+    /// The flattener at the requested sensor distance, whether or not the switch is on.
+    fn report_flattener(&self) -> Option<Flattener> {
+        self.flattener.as_ref().map(|(_, report)| Flattener {
+            spacing_offset_mm: self.spacing_offset_mm,
+            ..report.flattener
+        })
+    }
+
+    fn solved_figure(&self) -> Option<PrimaryFigure> {
+        self.cell_cache
+            .as_ref()
+            .and_then(|(_, result)| result.as_ref().ok())
+            .cloned()
     }
 
     /// The primary figure the ray trace should add, when Cell sag is on and the solve succeeded.
@@ -196,10 +246,12 @@ impl MyCass {
     fn start_optimise(&mut self, ctx: &egui::Context, design: &Design) {
         let (sender, receiver) = mpsc::channel();
         let design = design.clone();
+        let sensor_distance_mm = self.sensor_distance_mm;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = flattener::optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM);
-            let _ = sender.send((design.input, result));
+            let result =
+                flattener::optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM, sensor_distance_mm);
+            let _ = sender.send((design.input, sensor_distance_mm, result));
             ctx.request_repaint();
         });
         self.flattener_job = Some(receiver);
@@ -210,14 +262,17 @@ impl MyCass {
     fn poll_flattener(&mut self, ctx: &egui::Context) {
         if let Some(receiver) = &self.flattener_job {
             match receiver.try_recv() {
-                Ok((input, result)) => {
+                Ok((input, sensor_distance_mm, result)) => {
                     self.flattener_job = None;
-                    if input == self.input {
+                    if input == self.input
+                        && (sensor_distance_mm - self.sensor_distance_mm).abs() < 1e-6
+                    {
                         match result {
                             Ok(report) => {
+                                self.spacing_offset_mm =
+                                    self.sensor_distance_mm - report.flattener.back_focus_mm;
                                 self.flattener = Some((input, report));
                                 self.flattener_on = true;
-                                self.spacing_offset_mm = 0.0;
                             }
                             Err(error) => self.flattener_error = Some(error),
                         }
@@ -634,27 +689,39 @@ impl MyCass {
         if let Some(error) = &self.flattener_error {
             ui.label(egui::RichText::new(error).color(ui.visuals().warn_fg_color));
         }
+        if number_row(
+            ui,
+            "Last lens to sensor",
+            &mut self.sensor_distance_mm,
+            0.1,
+            15.0,
+            250.0,
+            " mm",
+        ) {
+            self.apply_sensor_spacing();
+        }
+        ui.label(
+            egui::RichText::new(
+                "The optimiser places the sensor this far behind the last lens. \
+                 Changing the distance moves the lenses and refocuses until you optimise again.",
+            )
+            .weak()
+            .small(),
+        );
         if let Some((_, report)) = &self.flattener {
             ui.label(
                 egui::RichText::new(flattener_table(report, self.spacing_offset_mm)).monospace(),
             );
-            number_row(
-                ui,
-                "Spacing offset to the sensor",
-                &mut self.spacing_offset_mm,
-                0.05,
-                -5.0,
-                5.0,
-                " mm",
-            );
-            ui.label(
-                egui::RichText::new(
-                    "+ moves the lenses toward the secondary; the sensor is refocused. \
-                     The RMS figures above are for the optimised spacing.",
-                )
-                .weak()
-                .small(),
-            );
+            if self.spacing_offset_mm.abs() > 0.05 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Last lens to sensor is {:+.2} mm from the optimised distance.",
+                        self.spacing_offset_mm
+                    ))
+                    .weak()
+                    .small(),
+                );
+            }
         }
     }
 
@@ -716,19 +783,55 @@ impl MyCass {
 
         ui.add_space(8.0);
         length_row(ui, "Back focal length", &mut self.input.back_focal_mm);
-        number_row(
+
+        ui.add_space(8.0);
+        ui.label("Edit either one. The other follows.");
+        if ui
+            .radio_value(&mut self.field_driver, FieldDriver::FullField, "Full field")
+            .changed()
+        {
+            self.reconcile_field();
+        }
+        if number_row(
             ui,
-            "Full field",
+            "",
             &mut self.input.full_field_deg,
             0.01,
             0.0,
             60.0,
             " °",
-        );
+        ) {
+            self.field_driver = FieldDriver::FullField;
+            self.reconcile_field();
+        }
+        if ui
+            .radio_value(
+                &mut self.field_driver,
+                FieldDriver::SecondaryDiameter,
+                "Secondary diameter",
+            )
+            .changed()
+        {
+            self.reconcile_field();
+        }
+        if length_row(ui, "", &mut self.secondary_diameter_mm) {
+            self.field_driver = FieldDriver::SecondaryDiameter;
+            self.reconcile_field();
+        }
+        if let Some(error) = &self.field_error {
+            ui.label(
+                egui::RichText::new(error)
+                    .color(ui.visuals().warn_fg_color)
+                    .small(),
+            );
+        }
         if let Ok(design) = design {
             ui.label(
-                egui::RichText::new(format!("Image diameter {:.2} mm", design.image_diameter_mm))
-                    .weak(),
+                egui::RichText::new(format!(
+                    "Image diameter {:.2} mm. On axis the secondary is at least {:.2} mm.",
+                    design.image_diameter_mm, design.secondary_min_diameter_mm
+                ))
+                .weak(),
             );
         }
 
@@ -1495,6 +1598,9 @@ impl MyCass {
             cell: self.cell.clone(),
             spider_on: self.spider_on,
             spider_thickness_mm: self.spider_thickness_mm,
+            field_driver: self.field_driver,
+            secondary_diameter_mm: self.secondary_diameter_mm,
+            sensor_distance_mm: self.sensor_distance_mm,
         }
     }
 
@@ -1566,6 +1672,10 @@ impl MyCass {
         self.cell = setup.cell;
         self.spider_on = setup.spider_on;
         self.spider_thickness_mm = setup.spider_thickness_mm;
+        self.field_driver = setup.field_driver;
+        self.secondary_diameter_mm = setup.secondary_diameter_mm;
+        self.sensor_distance_mm = setup.sensor_distance_mm;
+        self.reconcile_field();
         self.star_cache = None;
         self.spot_cache = None;
         self.cell_cache = None;
@@ -1578,92 +1688,103 @@ impl MyCass {
         self.cancel_traces();
         optics::sync_driver(&mut input);
         self.input = input;
+        self.field_driver = FieldDriver::FullField;
+        self.reconcile_field();
         self.star_cache = None;
         self.spot_cache = None;
         self.cell_cache = None;
         self.plate = None;
     }
 
-    fn report_text(&self, design: &Design) -> String {
-        let mut text = report::report(design);
-        text.push_str("\nSession\n");
-        if let Some(cache) = &self.star_cache {
-            if cache.input == design.input && cache.settings == self.star {
-                if let Ok(result) = &cache.result {
-                    text.push_str(&format!(
-                        "  Best focus shift          {:+.4} mm\n  \
-                         Pointing correction       {:.2} arcsec\n  \
-                         RMS spot at best focus    {:.2} µm\n",
-                        result.focus_shift_mm, result.pointing_shift_arcsec, result.rms_spot_um
-                    ));
-                }
-            }
-        }
-        if let Some(cache) = &self.spot_cache {
-            if cache.input == design.input && cache.settings == self.spot {
-                if let Ok(diagram) = &cache.result {
-                    if let Some(centre) = diagram.spots.iter().find(|spot| spot.cell == (0, 0)) {
-                        text.push_str(&format!(
-                            "  Centre spot RMS           {:.2} µm\n",
-                            centre.rms_um
-                        ));
-                    }
-                }
-            }
-        }
-        if self.cell_on {
-            match self.cell_cache.as_ref().map(|(_, result)| result) {
-                Some(Ok(figure)) => text.push_str(&format!(
-                    "  Cell sag after refocus    {:.1} nm RMS\n",
-                    figure.rms_refocus_nm
-                )),
-                Some(Err(error)) => {
-                    text.push_str(&format!("  Cell sag                  {error}\n"))
-                }
-                None => text.push_str("  Cell sag                  solving\n"),
-            }
-        }
+    fn cached_stars(
+        &self,
+        design: &Design,
+        flattener: Option<&Flattener>,
+        figure: Option<&PrimaryFigure>,
+    ) -> Option<StarResult> {
+        let cache = self.star_cache.as_ref()?;
+        let same = cache.input == design.input
+            && cache.settings == self.star
+            && cache.flattener.as_ref() == flattener
+            && cache.figure.as_ref() == figure
+            && cache.spider_mm == self.spider_mm();
+        same.then(|| cache.result.as_ref().ok().cloned()).flatten()
+    }
+
+    fn cached_spots(
+        &self,
+        design: &Design,
+        flattener: Option<&Flattener>,
+        figure: Option<&PrimaryFigure>,
+    ) -> Option<SpotDiagram> {
+        let cache = self.spot_cache.as_ref()?;
+        let same = cache.input == design.input
+            && cache.settings == self.spot
+            && cache.mis == self.star.mis
+            && cache.flattener.as_ref() == flattener
+            && cache.figure.as_ref() == figure
+            && cache.spider_mm == self.spider_mm();
+        same.then(|| cache.result.as_ref().ok().cloned()).flatten()
+    }
+
+    fn pdf_preamble(&self) -> String {
+        let mis = &self.star.mis;
+        let model = match self.star.model {
+            ImageModel::Geometric => "Geometric ray trace",
+            ImageModel::Diffraction => "Diffraction",
+        };
+        let field = match self.spot.field {
+            FieldExtent::Design => "the design field",
+            FieldExtent::FullFrame => "a full-frame sensor",
+            FieldExtent::ApsC => "an APS-C sensor",
+        };
+        let mut lines = vec![
+            format!(
+                "Collimation: secondary decenter {:+.3} / {:+.3} mm, despace {:+.3} mm, secondary tilt {:+.2} / {:+.2} arcmin, primary tilt {:+.2} / {:+.2} arcmin.",
+                mis.decenter_x_mm,
+                mis.decenter_y_mm,
+                mis.despace_mm,
+                mis.tilt_x_arcmin,
+                mis.tilt_y_arcmin,
+                mis.primary_tilt_x_arcmin,
+                mis.primary_tilt_y_arcmin
+            ),
+            format!(
+                "Star field {:+.2} / {:+.2} arcmin. Focuser ±{:.2} mm. {model} at {:.0} nm.",
+                self.star.field_arcmin.0,
+                self.star.field_arcmin.1,
+                self.star.defocus_mm.abs(),
+                self.star.wavelength_nm
+            ),
+            format!("Spot diagram over {field}."),
+        ];
         if self.spider_on {
-            text.push_str(&format!(
-                "  Spider vanes              {:.2} mm, four vanes along x and y\n",
+            lines.push(format!(
+                "Spider vanes {:.2} mm, four vanes along x and y.",
                 self.spider_mm()
             ));
         }
-        if self.flattener_on {
-            text.push_str(&format!(
-                "  Flattener spacing offset  {:+.2} mm\n",
-                self.spacing_offset_mm
+        if let Some((_, report)) = &self.flattener {
+            lines.push(format!(
+                "Flattener last lens to sensor {:.2} mm (optimised {:.2} mm).",
+                self.sensor_distance_mm, report.flattener.back_focus_mm
             ));
+        } else {
+            lines.push(
+                "No flattener has been optimised, so there is no flattener comparison.".to_string(),
+            );
         }
-        text
-    }
-
-    fn star_pictures(&self, design: &Design) -> Option<Vec<pdf::Picture>> {
-        let cache = self.star_cache.as_ref()?;
-        if cache.input != design.input
-            || cache.settings != self.star
-            || cache.flattener != self.active_flattener()
-            || cache.figure != self.traced_figure()
-            || cache.spider_mm != self.spider_mm()
-        {
-            return None;
+        match self.cell_cache.as_ref().map(|(_, result)| result) {
+            Some(Ok(figure)) => lines.push(format!(
+                "Cell sag {:.1} nm RMS after refocus. The sections compare the ideal primary with this sag.",
+                figure.rms_refocus_nm
+            )),
+            Some(Err(error)) => lines.push(format!("Cell sag failed: {error}")),
+            None => lines.push(
+                "Cell sag is not solved yet, so there is no cell comparison.".to_string(),
+            ),
         }
-        let result = cache.result.as_ref().ok()?;
-        let travel = self.star.defocus_mm.abs();
-        Some(vec![
-            pdf::Picture {
-                caption: format!("intra-focal  -{travel:.2} mm"),
-                image: result.intra.clone(),
-            },
-            pdf::Picture {
-                caption: "best focus".to_string(),
-                image: result.focus.clone(),
-            },
-            pdf::Picture {
-                caption: format!("extra-focal  +{travel:.2} mm"),
-                image: result.extra.clone(),
-            },
-        ])
+        lines.join("\n")
     }
 
     fn export_pdf(&mut self, design: &Design) {
@@ -1675,53 +1796,78 @@ impl MyCass {
         else {
             return;
         };
-        let body = self.report_text(design);
-        let cached = self.star_pictures(design);
+        struct Case {
+            title: String,
+            flattener: Option<Flattener>,
+            figure: Option<PrimaryFigure>,
+            stars: Option<StarResult>,
+            spots: Option<SpotDiagram>,
+        }
+        let one = |title: &str, flattener: Option<Flattener>, figure: Option<PrimaryFigure>| Case {
+            title: title.to_string(),
+            stars: self.cached_stars(design, flattener.as_ref(), figure.as_ref()),
+            spots: self.cached_spots(design, flattener.as_ref(), figure.as_ref()),
+            flattener,
+            figure,
+        };
+        let flat = self.report_flattener();
+        let figure = self.solved_figure();
+        let mut cases = vec![one("Ideal mirrors", None, None)];
+        if flat.is_some() {
+            cases.push(one("Flattener, ideal primary", flat.clone(), None));
+        }
+        if figure.is_some() {
+            cases.push(one("Cell sag, no flattener", None, figure.clone()));
+        }
+        if flat.is_some() && figure.is_some() {
+            cases.push(one("Flattener and cell sag", flat, figure));
+        }
+        let prescription = report::report(design);
+        let preamble = self.pdf_preamble();
         let design = design.clone();
-        let settings = self.star;
-        let flattener = self.active_flattener();
-        let figure = self.traced_figure();
+        let star_settings = self.star;
+        let spot_settings = self.spot;
         let spider_mm = self.spider_mm();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let pictures = if let Some(pictures) = cached {
-                pictures
-            } else {
-                match star::simulate(
-                    &design,
-                    &settings,
-                    flattener.as_ref(),
-                    figure.as_ref(),
-                    spider_mm,
-                    &Stop::none(),
-                ) {
-                    Ok(result) => {
-                        let travel = settings.defocus_mm.abs();
-                        vec![
-                            pdf::Picture {
-                                caption: format!("intra-focal  -{travel:.2} mm"),
-                                image: result.intra,
-                            },
-                            pdf::Picture {
-                                caption: "best focus".to_string(),
-                                image: result.focus,
-                            },
-                            pdf::Picture {
-                                caption: format!("extra-focal  +{travel:.2} mm"),
-                                image: result.extra,
-                            },
-                        ]
+            let views: Vec<pdf::Comparison> = cases
+                .into_iter()
+                .map(|case| {
+                    let stars = match case.stars {
+                        Some(result) => Ok(stars_from(&star_settings, result)),
+                        None => star::simulate(
+                            &design,
+                            &star_settings,
+                            case.flattener.as_ref(),
+                            case.figure.as_ref(),
+                            spider_mm,
+                            &Stop::none(),
+                        )
+                        .map(|result| stars_from(&star_settings, result)),
+                    };
+                    let spots = match case.spots {
+                        Some(diagram) => Ok(diagram),
+                        None => spot::simulate(
+                            &design,
+                            &star_settings.mis,
+                            &spot_settings,
+                            case.flattener.as_ref(),
+                            case.figure.as_ref(),
+                            spider_mm,
+                            &Stop::none(),
+                        ),
+                    };
+                    pdf::Comparison {
+                        title: case.title,
+                        stars,
+                        spots,
                     }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        return;
-                    }
-                }
-            };
-            let _ = sender.send(pdf::write(&path, "mycass", &body, &pictures));
+                })
+                .collect();
+            let _ = sender.send(pdf::write(&path, &prescription, &preamble, &views));
         });
         self.pdf_job = Some(PdfJob { rx: receiver });
-        self.status = "Writing the report…".to_string();
+        self.status = "Writing the report… tracing each comparison.".to_string();
     }
 
     fn poll_pdf(&mut self) {
@@ -1770,6 +1916,7 @@ impl eframe::App for MyCass {
         if self.pdf_job.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
+        self.reconcile_field();
         let design = optics::compute(&self.input);
         if let Ok(design) = &design {
             self.ensure_cell(design, ui.ctx());
@@ -1785,6 +1932,18 @@ impl eframe::App for MyCass {
         egui::CentralPanel::default().show(ui, |ui| {
             self.result_panel(ui, &design);
         });
+    }
+}
+
+fn stars_from(settings: &StarSettings, result: StarResult) -> pdf::Stars {
+    pdf::Stars {
+        intra: result.intra,
+        focus: result.focus,
+        extra: result.extra,
+        travel_mm: settings.defocus_mm,
+        focus_shift_mm: result.focus_shift_mm,
+        pointing_arcsec: result.pointing_shift_arcsec,
+        rms_um: result.rms_spot_um,
     }
 }
 

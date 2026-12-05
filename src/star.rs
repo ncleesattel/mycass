@@ -1026,7 +1026,7 @@ mod tests {
 
     #[test]
     fn aligned_donuts_with_the_flattener_stay_concentric_and_equal() {
-        use crate::flattener::{FULL_FRAME_HALF_DIAGONAL_MM, optimise};
+        use crate::flattener::{FULL_FRAME_HALF_DIAGONAL_MM, TARGET_BACK_FOCUS_MM, optimise};
         use crate::optics::{DesignKind, FocalDriver};
         let design = compute(&DesignInput {
             kind: DesignKind::RitcheyChretien,
@@ -1039,7 +1039,7 @@ mod tests {
             full_field_deg: 0.75,
         })
         .unwrap();
-        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM)
+        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM, TARGET_BACK_FOCUS_MM)
             .unwrap()
             .flattener;
         let settings = StarSettings {

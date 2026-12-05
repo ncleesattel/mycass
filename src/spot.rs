@@ -441,9 +441,9 @@ mod tests {
 
     #[test]
     fn flattener_shrinks_the_full_frame_spots() {
-        use crate::flattener::{FULL_FRAME_HALF_DIAGONAL_MM, optimise};
+        use crate::flattener::{FULL_FRAME_HALF_DIAGONAL_MM, TARGET_BACK_FOCUS_MM, optimise};
         let design = rc10();
-        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM)
+        let flattener = optimise(&design, FULL_FRAME_HALF_DIAGONAL_MM, TARGET_BACK_FOCUS_MM)
             .unwrap()
             .flattener;
         let settings = SpotSettings {

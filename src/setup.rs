@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cell::CellSetup;
-use crate::flattener::FlattenerReport;
-use crate::optics::DesignInput;
+use crate::flattener::{FlattenerReport, TARGET_BACK_FOCUS_MM};
+use crate::optics::{DesignInput, FieldDriver};
 use crate::spot::SpotSettings;
 use crate::star::StarSettings;
 
@@ -26,6 +26,19 @@ pub struct Setup {
     pub cell: CellSetup,
     pub spider_on: bool,
     pub spider_thickness_mm: f64,
+    /// Which of full field and secondary diameter the user edited last.
+    #[serde(default)]
+    pub field_driver: FieldDriver,
+    /// Illuminated secondary. Used when `field_driver` is the secondary.
+    #[serde(default)]
+    pub secondary_diameter_mm: f64,
+    /// Last flattener lens to the sensor.
+    #[serde(default = "default_sensor_distance")]
+    pub sensor_distance_mm: f64,
+}
+
+fn default_sensor_distance() -> f64 {
+    TARGET_BACK_FOCUS_MM
 }
 
 pub enum Loaded {
@@ -38,9 +51,15 @@ pub fn parse(bytes: &[u8]) -> Result<Loaded, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("Could not read the file: {error}"))?;
     if value.get("mycass_setup").is_some() {
-        serde_json::from_value(value)
-            .map(Loaded::Setup)
-            .map_err(|error| format!("Could not read the setup: {error}"))
+        let had_sensor = value.get("sensor_distance_mm").is_some();
+        let mut setup: Setup = serde_json::from_value(value)
+            .map_err(|error| format!("Could not read the setup: {error}"))?;
+        if !had_sensor {
+            if let Some(report) = &setup.flattener {
+                setup.sensor_distance_mm = report.flattener.back_focus_mm + setup.spacing_offset_mm;
+            }
+        }
+        Ok(Loaded::Setup(setup))
     } else {
         serde_json::from_value(value)
             .map(Loaded::Design)
@@ -72,6 +91,9 @@ mod tests {
             cell: CellSetup::default(),
             spider_on: true,
             spider_thickness_mm: 1.5,
+            field_driver: FieldDriver::FullField,
+            secondary_diameter_mm: 58.0,
+            sensor_distance_mm: 80.0,
         };
         let text = to_json(&setup).unwrap();
         let Loaded::Setup(back) = parse(text.as_bytes()).unwrap() else {
