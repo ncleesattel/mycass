@@ -54,6 +54,7 @@ It runs offline. All lengths are in millimetres.
   - mirror spacing Δz
 - Three views side by side: intra-focal, best focus and extra-focal, with a crosshair at the sensor centre and a µm scale bar.
 - **Geometric** mode, from an exact ray trace through the conic mirrors, or **Diffraction** mode, from an FFT of the traced wavefront that shows Fresnel rings and the Airy pattern.
+- Four spider vanes, each 0.5 to 2.5 mm thick, block the incoming beam. Diffraction then shows the spikes.
 - Readouts: focus shift, pointing shift, how far the secondary's shadow is off-centre in the donut, and RMS spot size. Warnings appear when light misses the secondary.
 - An off-axis star position shows the field astigmatism of an RC.
 
@@ -62,7 +63,7 @@ The screenshot at the top shows the geometric view with the secondary tilted 4�
 <img src="docs/screenshots/collimation-diffraction.png" width="880" alt="Collimation tab in Diffraction mode with the same 4 arcmin secondary tilt">
 
 ### Spot diagram
-- Nine stars at the centre, edges and corners, either across the design field circle or a full-frame 36 × 24 mm sensor.
+- Nine stars at the centre, edges and corners, across the design field circle, a full-frame 36 × 24 mm sensor, or an APS-C 23.6 × 15.6 mm sensor.
 - RMS and GEO radius for each spot, drawn against the Airy disk.
 - Focus on the centre star or on the best average over the field, plus a focus offset.
 - Optionally applies the collimation errors from the Collimation tab.
@@ -189,7 +190,7 @@ cargo test --release
 
 - The `.len` import only understands the two-mirror layout. Files that contain lenses can't be imported.
 - The flattener isn't saved with the design. Optimise it again after opening a file.
-- The simulations don't model spider vanes, seeing, tube currents or camera tilt. The only mirror figure is the primary cell sag, and only while Cell sag is on.
+- The simulations don't model seeing, tube currents or camera tilt. The spider is four straight vanes. The only mirror figure is the primary cell sag, and only while Cell sag is on.
 - The design report uses third-order theory. The images and spot diagrams come from real ray traces.
 
 ## License

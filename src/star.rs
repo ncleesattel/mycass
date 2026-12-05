@@ -86,6 +86,7 @@ pub fn simulate(
     settings: &StarSettings,
     flattener: Option<&Flattener>,
     figure: Option<&PrimaryFigure>,
+    spider_mm: f64,
 ) -> Result<StarResult, String> {
     if !settings.defocus_mm.is_finite() {
         return Err("The focuser travel must be a number.".to_string());
@@ -104,6 +105,11 @@ pub fn simulate(
         let system = match figure {
             Some(sag) => system.with_primary_figure(sag.clone()),
             None => system,
+        };
+        let system = if spider_mm > 0.0 {
+            system.with_spider(spider_mm)
+        } else {
+            system
         };
         match flattener {
             Some(f) => system.with_flattener(f, settings.wavelength_nm),
@@ -392,7 +398,16 @@ fn diffraction<const N: usize>(
     let for_phase = (1.5 * 4.0 * radius * slope / wavelength_mm).ceil() as usize;
     // The FFT field of view, λF/Δ, has to cover the geometric frame.
     let for_frame = (2.2 * half_mm * 2.0 * radius / (wavelength_mm * focal_mm)).ceil() as usize;
-    let mut n = MIN_DIFFRACTION_GRID.max(for_phase).max(for_frame);
+    // Two samples across each vane, so a 0.5 mm spider still casts spikes.
+    let for_spider = if system.spider_mm() > 0.0 {
+        (4.0 * radius / system.spider_mm()).ceil() as usize
+    } else {
+        0
+    };
+    let mut n = MIN_DIFFRACTION_GRID
+        .max(for_phase)
+        .max(for_frame)
+        .max(for_spider);
     n += n % 2;
     let note = (n > MAX_DIFFRACTION_GRID).then(|| {
         n = MAX_DIFFRACTION_GRID;
@@ -414,11 +429,12 @@ fn diffraction<const N: usize>(
 fn pupil_grid(system: &System, field: (f64, f64), n: usize) -> (f64, Vec<Option<Ray>>) {
     let radius = system.aperture_radius_mm;
     let spacing = 2.0 * radius / n as f64;
+    let (shift_x, shift_y) = spider_grid_shift(system, field, radius, spacing);
     let mut rays = Vec::with_capacity(n * n);
     for j in 0..n {
-        let y = -radius + (j as f64 + 0.5) * spacing;
+        let y = -radius + (j as f64 + 0.5) * spacing + shift_y;
         for i in 0..n {
-            let x = -radius + (i as f64 + 0.5) * spacing;
+            let x = -radius + (i as f64 + 0.5) * spacing + shift_x;
             rays.push(if x * x + y * y <= radius * radius {
                 system.trace_to_exit(x, y, field)
             } else {
@@ -427,6 +443,27 @@ fn pupil_grid(system: &System, field: (f64, f64), n: usize) -> (f64, Vec<Option<
         }
     }
     (spacing, rays)
+}
+
+/// Shift so one sample sits on each vane. At most half a sample, so the
+/// aperture coverage barely changes.
+fn spider_grid_shift(system: &System, field: (f64, f64), radius: f64, spacing: f64) -> (f64, f64) {
+    let Some((x, y)) = system.spider_pupil_anchor(field) else {
+        return (0.0, 0.0);
+    };
+    (
+        snap_to_sample(x, radius, spacing),
+        snap_to_sample(y, radius, spacing),
+    )
+}
+
+fn snap_to_sample(target: f64, radius: f64, spacing: f64) -> f64 {
+    let first = -radius + 0.5 * spacing;
+    let mut delta = (target - first).rem_euclid(spacing);
+    if delta > spacing * 0.5 {
+        delta -= spacing;
+    }
+    delta
 }
 
 /// Optical path difference of each ray against a reference sphere centred on
@@ -625,6 +662,7 @@ mod tests {
             },
             None,
             None,
+            0.0,
         )
         .unwrap()
     }
@@ -784,6 +822,7 @@ mod tests {
             },
             None,
             None,
+            0.0,
         );
         assert!(result.is_err());
         let partial = run(
@@ -807,6 +846,7 @@ mod tests {
             },
             None,
             None,
+            0.0,
         )
         .unwrap()
     }
@@ -974,7 +1014,7 @@ mod tests {
             defocus_mm: 1.0,
             ..StarSettings::default()
         };
-        let result = simulate(&design, &settings, Some(&flattener), None).unwrap();
+        let result = simulate(&design, &settings, Some(&flattener), None, 0.0).unwrap();
         assert!(result.warning.is_none(), "{:?}", result.warning);
         assert!(result.focus_shift_mm.abs() < 1e-4 && result.pointing_shift_arcsec < 0.01);
         let (ix, iy, ir) = moments(&result.intra);

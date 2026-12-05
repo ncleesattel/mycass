@@ -32,6 +32,7 @@ struct StarCache {
     settings: StarSettings,
     flattener: Option<Flattener>,
     figure: Option<PrimaryFigure>,
+    spider_mm: f64,
     result: Result<StarResult, String>,
     textures: Option<[egui::TextureHandle; 3]>,
 }
@@ -43,6 +44,7 @@ struct SpotCache {
     flattener: Option<Flattener>,
     mis: Misalignment,
     figure: Option<PrimaryFigure>,
+    spider_mm: f64,
     result: Result<SpotDiagram, String>,
 }
 
@@ -73,6 +75,9 @@ pub struct MyCass {
     cell_cache: Option<(cell::FigureKey, Result<PrimaryFigure, String>)>,
     cell_job: Option<mpsc::Receiver<CellOpt>>,
     cell_note: Option<String>,
+    spider_on: bool,
+    /// Width of each vane, millimetres, from 0.5 to 2.5.
+    spider_thickness_mm: f64,
 }
 
 impl MyCass {
@@ -98,6 +103,17 @@ impl MyCass {
             cell_cache: None,
             cell_job: None,
             cell_note: None,
+            spider_on: true,
+            spider_thickness_mm: 1.0,
+        }
+    }
+
+    /// Vane width the ray trace should use. Zero leaves the pupil clear.
+    fn spider_mm(&self) -> f64 {
+        if self.spider_on {
+            self.spider_thickness_mm.clamp(0.5, 2.5)
+        } else {
+            0.0
         }
     }
 
@@ -272,6 +288,32 @@ impl MyCass {
             None => Err("The plate model is missing.".to_string()),
         };
         self.cell_cache = Some((key, result));
+    }
+
+    fn spider_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Spider").strong());
+        ui.label(
+            egui::RichText::new(
+                "Four vanes in a cross hold the secondary. Each vane stops the light that hits it, \
+                 which puts spikes on the diffraction image and removes those rays from the spots.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.checkbox(&mut self.spider_on, "Spider vanes");
+        ui.add_enabled_ui(self.spider_on, |ui| {
+            number_row(
+                ui,
+                "Vane thickness",
+                &mut self.spider_thickness_mm,
+                0.05,
+                0.5,
+                2.5,
+                " mm",
+            );
+        });
     }
 
     fn cell_section(&mut self, ui: &mut egui::Ui, design: &Result<Design, DesignError>) {
@@ -606,6 +648,7 @@ impl MyCass {
         }
 
         self.cell_section(ui, design);
+        self.spider_section(ui);
 
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -856,12 +899,20 @@ impl MyCass {
                 && cache.settings == self.star
                 && cache.flattener == self.active_flattener()
                 && cache.figure == figure
+                && cache.spider_mm == self.spider_mm()
         });
         if fresh {
             return;
         }
         let flattener = self.active_flattener();
-        let result = star::simulate(design, &self.star, flattener.as_ref(), figure.as_ref());
+        let spider_mm = self.spider_mm();
+        let result = star::simulate(
+            design,
+            &self.star,
+            flattener.as_ref(),
+            figure.as_ref(),
+            spider_mm,
+        );
         let textures = result.as_ref().ok().map(|result| {
             [
                 star_texture(ctx, "intra", &result.intra),
@@ -874,6 +925,7 @@ impl MyCass {
             settings: self.star,
             flattener,
             figure,
+            spider_mm,
             result,
             textures,
         });
@@ -938,6 +990,7 @@ impl MyCass {
         ];
         ui.label(egui::RichText::new(lines.join("\n")).monospace());
         self.cell_trace_note(ui);
+        self.spider_note(ui, cache.spider_mm);
         ui.label(
             egui::RichText::new(
                 "Seen looking along the light toward the camera, +y up and +x right. \
@@ -945,6 +998,19 @@ impl MyCass {
                  the crosshair marks that spot on the sensor. The best-focus view has its \
                  own, finer scale.",
             )
+            .weak()
+            .small(),
+        );
+    }
+
+    fn spider_note(&self, ui: &mut egui::Ui, thickness_mm: f64) {
+        if thickness_mm <= 0.0 {
+            return;
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "Spider vanes are on, each {thickness_mm:.2} mm wide, along x and y."
+            ))
             .weak()
             .small(),
         );
@@ -1015,6 +1081,11 @@ impl MyCass {
             FieldExtent::FullFrame,
             "Full-frame sensor 36 × 24 mm",
         );
+        ui.radio_value(
+            &mut self.spot.field,
+            FieldExtent::ApsC,
+            "APS-C sensor 23.6 × 15.6 mm",
+        );
         ui.add_space(4.0);
         number_row(
             ui,
@@ -1068,23 +1139,27 @@ impl MyCass {
                 && cache.mis == self.star.mis
                 && cache.flattener == self.active_flattener()
                 && cache.figure == figure
+                && cache.spider_mm == self.spider_mm()
         });
         if fresh {
             return;
         }
         let flattener = self.active_flattener();
+        let spider_mm = self.spider_mm();
         self.spot_cache = Some(SpotCache {
             input: design.input.clone(),
             settings: self.spot,
             flattener,
             mis: self.star.mis,
             figure: figure.clone(),
+            spider_mm,
             result: spot::simulate(
                 design,
                 &self.star.mis,
                 &self.spot,
                 flattener.as_ref(),
                 figure.as_ref(),
+                spider_mm,
             ),
         });
     }
@@ -1123,9 +1198,11 @@ impl MyCass {
         ];
         ui.label(egui::RichText::new(lines.join("\n")).monospace());
         self.cell_trace_note(ui);
+        self.spider_note(ui, cache.spider_mm);
         let field = match cache.settings.field {
             FieldExtent::Design => "the field circle",
             FieldExtent::FullFrame => "a 36 × 24 mm sensor",
+            FieldExtent::ApsC => "a 23.6 × 15.6 mm APS-C sensor",
         };
         let lenses = if cache.flattener.is_some() {
             " through the flattener"
@@ -1164,7 +1241,12 @@ impl MyCass {
             });
         ui.separator();
         match design {
-            Ok(design) => draw_layout(ui, design, self.active_flattener().as_ref()),
+            Ok(design) => draw_layout(
+                ui,
+                design,
+                self.active_flattener().as_ref(),
+                self.spider_mm(),
+            ),
             Err(_) => {
                 ui.label("The layout appears once the inputs describe a real Cassegrain.");
             }
@@ -1547,7 +1629,7 @@ fn nice_length(length: f64) -> f64 {
 /// The d line, used to draw the rays through the flattener.
 const LAYOUT_WAVELENGTH_NM: f64 = 587.56;
 
-fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>) {
+fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>, spider_mm: f64) {
     ui.label(egui::RichText::new("Layout").strong());
     let width = ui.available_width();
     let (response, painter) = ui.allocate_painter(egui::vec2(width, 250.0), egui::Sense::hover());
@@ -1626,6 +1708,20 @@ fn draw_layout(ui: &mut egui::Ui, design: &Design, flattener: Option<&Flattener>
         secondary_radius,
         mirror,
     );
+    if spider_mm > 0.0 {
+        let vane = egui::Color32::from_rgb(176, 180, 188);
+        let width = ((spider_mm * scale) as f32).max(1.5);
+        let stroke = egui::Stroke::new(width, vane);
+        for sign in [-1.0, 1.0] {
+            painter.line_segment(
+                [
+                    to_screen(-separation, sign * secondary_radius),
+                    to_screen(-separation, sign * radius),
+                ],
+                stroke,
+            );
+        }
+    }
 
     if let Some(lenses) = &lenses {
         for pair in lenses.surfaces.chunks(2) {

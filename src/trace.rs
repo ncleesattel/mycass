@@ -306,6 +306,8 @@ pub struct System {
     pub aperture_radius_mm: f64,
     /// Paraxial focus of the aligned telescope, behind the lens group if any.
     pub nominal_focus_z_mm: f64,
+    /// Width of each of the four spider vanes. Zero leaves the pupil clear.
+    spider_mm: f64,
 }
 
 impl System {
@@ -343,7 +345,53 @@ impl System {
             lenses: None,
             aperture_radius_mm: aperture,
             nominal_focus_z_mm: design.input.back_focal_mm,
+            spider_mm: 0.0,
         }
+    }
+
+    /// Four vanes in a cross, centred on the secondary, square to the tube axis.
+    ///
+    /// They sit in the incoming beam and remove any ray that meets a vane.
+    /// The cross moves with the secondary's decenter, since the vanes hold it.
+    pub fn with_spider(mut self, thickness_mm: f64) -> System {
+        self.spider_mm = thickness_mm.max(0.0);
+        self
+    }
+
+    pub(crate) fn spider_mm(&self) -> f64 {
+        self.spider_mm
+    }
+
+    /// Pupil point whose incoming ray crosses the spider at the vane crossing.
+    /// `None` when the spider is off. The diffraction grid uses it so a thin
+    /// vane is not missed between samples.
+    pub(crate) fn spider_pupil_anchor(&self, field: (f64, f64)) -> Option<(f64, f64)> {
+        if self.spider_mm <= 0.0 {
+            return None;
+        }
+        let z = self.secondary.vertex.z;
+        Some((
+            self.secondary.vertex.x - field.0.tan() * z,
+            self.secondary.vertex.y - field.1.tan() * z,
+        ))
+    }
+
+    /// Whether this incoming ray meets a vane before the primary.
+    fn hits_spider(&self, ray: &Ray) -> bool {
+        let half = self.spider_mm * 0.5;
+        if half <= 0.0 || ray.dir.z.abs() < 1e-12 {
+            return false;
+        }
+        let z = self.secondary.vertex.z;
+        let t = (z - ray.origin.z) / ray.dir.z;
+        if t <= 0.0 {
+            return false;
+        }
+        let x = ray.origin.x + ray.dir.x * t;
+        let y = ray.origin.y + ray.dir.y * t;
+        let dx = (x - self.secondary.vertex.x).abs();
+        let dy = (y - self.secondary.vertex.y).abs();
+        dx <= half || dy <= half
     }
 
     /// Put `lenses` in the converging beam behind the secondary. The lenses
@@ -378,7 +426,7 @@ impl System {
             dir,
             path_mm: 0.0,
         };
-        if self.secondary.blocks(&ray) {
+        if self.hits_spider(&ray) || self.secondary.blocks(&ray) {
             return None;
         }
         self.primary.reflect(&ray)
@@ -629,5 +677,30 @@ mod tests {
         let bent = ideal.with_primary_figure(PrimaryFigure::from_coefficients(radius, coeff));
         let shift = (axis_crossing(&bent, height) - axis_crossing(&flat, height)).abs();
         assert!(shift > 0.05, "focus moved only {shift} mm");
+    }
+
+    #[test]
+    fn spider_vanes_block_the_cross_and_move_with_the_secondary() {
+        let design = design(DesignKind::Classical);
+        let open = System::from_design(&design, &Misalignment::default());
+        let spider = open.clone().with_spider(1.0);
+        let height = design.input.primary_diameter_mm * 0.35;
+        assert!(open.trace_to_exit(height, 0.0, (0.0, 0.0)).is_some());
+        assert!(spider.trace_to_exit(height, 0.0, (0.0, 0.0)).is_none());
+        assert!(spider.trace_to_exit(0.0, height, (0.0, 0.0)).is_none());
+        assert!(spider.trace_to_exit(height, height, (0.0, 0.0)).is_some());
+        // Just beside a 1 mm vane.
+        assert!(spider.trace_to_exit(height, 0.6, (0.0, 0.0)).is_some());
+
+        let shifted = System::from_design(
+            &design,
+            &Misalignment {
+                decenter_x_mm: 4.0,
+                ..Misalignment::default()
+            },
+        )
+        .with_spider(1.0);
+        assert!(shifted.trace_to_exit(4.0, height, (0.0, 0.0)).is_none());
+        assert!(shifted.trace_to_exit(0.0, height, (0.0, 0.0)).is_some());
     }
 }

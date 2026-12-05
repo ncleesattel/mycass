@@ -27,6 +27,8 @@ pub enum FieldExtent {
     Design,
     /// The centre, edges and corners of a 36 × 24 mm sensor.
     FullFrame,
+    /// The centre, edges and corners of a 23.6 × 15.6 mm APS-C sensor.
+    ApsC,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +84,7 @@ pub fn simulate(
     settings: &SpotSettings,
     flattener: Option<&Flattener>,
     figure: Option<&PrimaryFigure>,
+    spider_mm: f64,
 ) -> Result<SpotDiagram, String> {
     if !settings.focus_offset_mm.is_finite() {
         return Err("The focus offset must be a number.".to_string());
@@ -99,6 +102,11 @@ pub fn simulate(
         Some(sag) => system.with_primary_figure(sag.clone()),
         None => system,
     };
+    let system = if spider_mm > 0.0 {
+        system.with_spider(spider_mm)
+    } else {
+        system
+    };
     let system = match flattener {
         Some(f) => system.with_flattener(f, settings.wavelength_nm),
         None => system,
@@ -112,7 +120,8 @@ pub fn simulate(
     let mut worst_loss: f64 = 0.0;
     let fields = match settings.field {
         FieldExtent::Design => field_points(design.input.full_field_deg),
-        FieldExtent::FullFrame => full_frame_points(design.system_focal_length_mm),
+        FieldExtent::FullFrame => sensor_points(design.system_focal_length_mm, 36.0, 24.0),
+        FieldExtent::ApsC => sensor_points(design.system_focal_length_mm, 23.6, 15.6),
     };
     for field in fields {
         let angle = (field.0 * arcmin, field.1 * arcmin);
@@ -211,13 +220,16 @@ fn field_points(full_field_deg: f64) -> Vec<(f64, f64)> {
     points
 }
 
-/// The centre, edge midpoints and corners of a 36 × 24 mm sensor, as sky angles in arcmin.
-fn full_frame_points(focal_mm: f64) -> Vec<(f64, f64)> {
+/// The centre, edge midpoints and corners of a rectangular sensor, as sky angles in arcmin.
+fn sensor_points(focal_mm: f64, width_mm: f64, height_mm: f64) -> Vec<(f64, f64)> {
     let to_arcmin = |mm: f64| (mm / focal_mm).atan() * 180.0 * 60.0 / std::f64::consts::PI;
     let mut points = Vec::with_capacity(9);
     for j in [1, 0, -1] {
         for i in [-1, 0, 1] {
-            points.push((to_arcmin(18.0 * i as f64), to_arcmin(12.0 * j as f64)));
+            points.push((
+                to_arcmin(width_mm / 2.0 * i as f64),
+                to_arcmin(height_mm / 2.0 * j as f64),
+            ));
         }
     }
     points
@@ -311,7 +323,7 @@ mod tests {
         mis: &Misalignment,
         settings: &SpotSettings,
     ) -> Result<SpotDiagram, String> {
-        super::simulate(design, mis, settings, None, None)
+        super::simulate(design, mis, settings, None, None, 0.0)
     }
 
     fn at(diagram: &SpotDiagram, cell: (i32, i32)) -> &FieldSpot {
@@ -432,6 +444,7 @@ mod tests {
             &settings,
             Some(&flattener),
             None,
+            0.0,
         )
         .unwrap();
         assert_eq!(flat.spots.len(), 9);
@@ -473,5 +486,30 @@ mod tests {
             simulate(&design, &Misalignment::default(), &SpotSettings::default()).unwrap();
         assert_eq!(diagram.spots.len(), 1);
         assert_eq!(diagram.spots[0].cell, (0, 0));
+    }
+
+    #[test]
+    fn aps_c_is_the_smaller_rectangle() {
+        let design = rc10();
+        let reach = |field| {
+            let diagram = simulate(
+                &design,
+                &Misalignment::default(),
+                &SpotSettings {
+                    field,
+                    ..SpotSettings::default()
+                },
+            )
+            .unwrap();
+            diagram
+                .spots
+                .iter()
+                .map(|s| s.field_arcmin.0.abs())
+                .fold(0.0_f64, f64::max)
+        };
+        let aps = reach(FieldExtent::ApsC);
+        let full = reach(FieldExtent::FullFrame);
+        assert!((aps - full * 23.6 / 36.0).abs() < 0.05, "{aps} vs {full}");
+        assert!(aps < full);
     }
 }
