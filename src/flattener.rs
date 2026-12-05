@@ -32,7 +32,7 @@ const CURVATURE_SCALE: f64 = 1e3;
 /// Keeps every sphere wider than the clear aperture.
 const MAX_CURVATURE: f64 = 0.95 / CLEAR_RADIUS_MM;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Flattener {
     /// Glass of the lens nearer the secondary, then the one nearer the sensor.
     pub glasses: [Glass; 2],
@@ -49,7 +49,7 @@ pub struct Flattener {
     pub spacing_offset_mm: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FlattenerReport {
     pub flattener: Flattener,
     pub magnification: f64,

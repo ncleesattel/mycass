@@ -1,6 +1,7 @@
 //! A small catalogue of Schott optical glasses with Sellmeier dispersion.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Glass {
     NBk7,
     NK5,

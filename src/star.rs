@@ -5,13 +5,16 @@
 //! where the aligned telescope would put it, the way you re-centre a star
 //! before judging the donut.
 
+use rayon::prelude::*;
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
 use crate::figure::PrimaryFigure;
 use crate::flattener::Flattener;
 use crate::optics::Design;
-use crate::trace::{Misalignment, Ray, System, Vec3};
+use crate::trace::{Misalignment, Ray, Stop, System, Vec3};
+
+pub const STOPPED: &str = "stopped";
 
 const ARCSEC: f64 = 180.0 / std::f64::consts::PI * 3600.0;
 /// Pupil samples across the diameter for the images.
@@ -28,13 +31,14 @@ const PROBE_GRID: usize = 64;
 const MIN_DIFFRACTION_GRID: usize = 128;
 const MAX_DIFFRACTION_GRID: usize = 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ImageModel {
     Geometric,
     Diffraction,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StarSettings {
     pub mis: Misalignment,
     /// Focuser travel either side of best focus.
@@ -87,6 +91,7 @@ pub fn simulate(
     flattener: Option<&Flattener>,
     figure: Option<&PrimaryFigure>,
     spider_mm: f64,
+    stop: &Stop,
 ) -> Result<StarResult, String> {
     if !settings.defocus_mm.is_finite() {
         return Err("The focuser travel must be a number.".to_string());
@@ -119,11 +124,14 @@ pub fn simulate(
     let aligned = build(&Misalignment::default());
     let z_ref = aligned.nominal_focus_z_mm;
     let coarse = pupil_samples(aligned.aperture_radius_mm, COARSE_GRID, 2);
-    let reference = trace_beam(&aligned, &coarse, field0);
+    if stop.is_stopped() {
+        return Err(STOPPED.to_string());
+    }
+    let reference = trace_beam(&aligned, &coarse, field0, stop);
     let reference_focus =
         best_focus(&reference, z_ref).ok_or("The aligned design does not focus this star.")?;
     let target = reference_focus.centroid;
-    let nudged = trace_beam(&aligned, &coarse, (field0.0 + NUDGE, field0.1));
+    let nudged = trace_beam(&aligned, &coarse, (field0.0 + NUDGE, field0.1), stop);
     let plate = centroid_at(&nudged, reference_focus.z)
         .map(|c| (c.0 - target.0) / NUDGE)
         .filter(|scale| scale.abs() > 1e-6)
@@ -131,7 +139,7 @@ pub fn simulate(
 
     let system = build(&settings.mis);
     let pupil = pupil_samples(system.aperture_radius_mm, GRID, 1);
-    let first = trace_beam(&system, &pupil, field0);
+    let first = trace_beam(&system, &pupil, field0, stop);
     if first.is_empty() {
         return Err(MISS.to_string());
     }
@@ -143,7 +151,10 @@ pub fn simulate(
     let field = (field0.0 - miss.0 / plate, field0.1 - miss.1 / plate);
     let pointing_shift_arcsec = miss.0.hypot(miss.1) / plate.abs() * ARCSEC;
 
-    let rays = trace_beam(&system, &pupil, field);
+    if stop.is_stopped() {
+        return Err(STOPPED.to_string());
+    }
+    let rays = trace_beam(&system, &pupil, field, stop);
     if rays.is_empty() {
         return Err(MISS.to_string());
     }
@@ -166,6 +177,7 @@ pub fn simulate(
             planes,
             wavelength_mm,
             design.system_focal_length_mm,
+            stop,
         ),
     };
 
@@ -228,10 +240,16 @@ fn jitter(index: u64) -> f64 {
     (z >> 11) as f64 / (1u64 << 53) as f64 - 0.5
 }
 
-fn trace_beam(system: &System, pupil: &[(f64, f64)], field: (f64, f64)) -> Vec<Ray> {
+fn trace_beam(system: &System, pupil: &[(f64, f64)], field: (f64, f64), stop: &Stop) -> Vec<Ray> {
     pupil
-        .iter()
-        .filter_map(|&(x, y)| system.trace_to_exit(x, y, field))
+        .par_iter()
+        .filter_map(|&(x, y)| {
+            if stop.is_stopped() {
+                None
+            } else {
+                system.trace_to_exit(x, y, field)
+            }
+        })
         .collect()
 }
 
@@ -368,13 +386,14 @@ fn diffraction<const N: usize>(
     planes: [(f64, f64); N],
     wavelength_mm: f64,
     focal_mm: f64,
+    stop: &Stop,
 ) -> ([StarImage; N], Option<String>) {
     let radius = system.aperture_radius_mm;
     let points = planes.map(|(z, _)| Vec3::new(target.0, target.1, z));
     let half_mm = planes.iter().map(|&(_, half)| half).fold(0.0, f64::max);
 
     // Keep the phase step between neighbouring samples well under π.
-    let (probe_spacing, probe) = pupil_grid(system, field, PROBE_GRID);
+    let (probe_spacing, probe) = pupil_grid(system, field, PROBE_GRID, stop);
     let mut slope: f64 = 0.0;
     for point in points {
         let opd = opd_map(&probe, point);
@@ -415,7 +434,7 @@ fn diffraction<const N: usize>(
             .to_string()
     });
 
-    let (spacing, rays) = pupil_grid(system, field, n);
+    let (spacing, rays) = pupil_grid(system, field, n, stop);
     let n_pad = (2 * n).next_power_of_two();
     let images = planes.map(|(z, half)| {
         let point = Vec3::new(target.0, target.1, z);
@@ -426,22 +445,31 @@ fn diffraction<const N: usize>(
 }
 
 /// Exit rays on a regular pupil grid, row-major with y increasing by row.
-fn pupil_grid(system: &System, field: (f64, f64), n: usize) -> (f64, Vec<Option<Ray>>) {
+fn pupil_grid(
+    system: &System,
+    field: (f64, f64),
+    n: usize,
+    stop: &Stop,
+) -> (f64, Vec<Option<Ray>>) {
     let radius = system.aperture_radius_mm;
     let spacing = 2.0 * radius / n as f64;
     let (shift_x, shift_y) = spider_grid_shift(system, field, radius, spacing);
-    let mut rays = Vec::with_capacity(n * n);
-    for j in 0..n {
-        let y = -radius + (j as f64 + 0.5) * spacing + shift_y;
-        for i in 0..n {
+    let rays = (0..n * n)
+        .into_par_iter()
+        .map(|k| {
+            if stop.is_stopped() {
+                return None;
+            }
+            let (j, i) = (k / n, k % n);
+            let y = -radius + (j as f64 + 0.5) * spacing + shift_y;
             let x = -radius + (i as f64 + 0.5) * spacing + shift_x;
-            rays.push(if x * x + y * y <= radius * radius {
+            if x * x + y * y <= radius * radius {
                 system.trace_to_exit(x, y, field)
             } else {
                 None
-            });
-        }
-    }
+            }
+        })
+        .collect();
     (spacing, rays)
 }
 
@@ -663,6 +691,7 @@ mod tests {
             None,
             None,
             0.0,
+            &Stop::none(),
         )
         .unwrap()
     }
@@ -823,6 +852,7 @@ mod tests {
             None,
             None,
             0.0,
+            &Stop::none(),
         );
         assert!(result.is_err());
         let partial = run(
@@ -847,6 +877,7 @@ mod tests {
             None,
             None,
             0.0,
+            &Stop::none(),
         )
         .unwrap()
     }
@@ -854,7 +885,7 @@ mod tests {
     fn focused_psf() -> (Design, Psf) {
         let design = classical();
         let system = System::from_design(&design, &Misalignment::default());
-        let (spacing, rays) = pupil_grid(&system, (0.0, 0.0), 64);
+        let (spacing, rays) = pupil_grid(&system, (0.0, 0.0), 64, &Stop::none());
         let point = Vec3::new(0.0, 0.0, design.input.back_focal_mm);
         let psf = psf(
             &rays,
@@ -930,13 +961,14 @@ mod tests {
         );
         let z_ref = design.input.back_focal_mm;
         let pupil = pupil_samples(system.aperture_radius_mm, GRID, 1);
-        let first = best_focus(&trace_beam(&system, &pupil, (0.0, 0.0)), z_ref).unwrap();
+        let stop = Stop::none();
+        let first = best_focus(&trace_beam(&system, &pupil, (0.0, 0.0), &stop), z_ref).unwrap();
         let field = (0.0, -first.centroid.1 / design.system_focal_length_mm);
-        let rays = trace_beam(&system, &pupil, field);
+        let rays = trace_beam(&system, &pupil, field, &stop);
         let z = best_focus(&rays, z_ref).unwrap().z - 3.0;
         let expected = centroid_at(&rays, z).unwrap().1;
 
-        let (spacing, grid) = pupil_grid(&system, field, 128);
+        let (spacing, grid) = pupil_grid(&system, field, 128, &stop);
         let point = Vec3::new(0.0, 0.0, z);
         let psf = psf(
             &grid,
@@ -1014,7 +1046,15 @@ mod tests {
             defocus_mm: 1.0,
             ..StarSettings::default()
         };
-        let result = simulate(&design, &settings, Some(&flattener), None, 0.0).unwrap();
+        let result = simulate(
+            &design,
+            &settings,
+            Some(&flattener),
+            None,
+            0.0,
+            &Stop::none(),
+        )
+        .unwrap();
         assert!(result.warning.is_none(), "{:?}", result.warning);
         assert!(result.focus_shift_mm.abs() < 1e-4 && result.pointing_shift_arcsec < 0.01);
         let (ix, iy, ir) = moments(&result.intra);

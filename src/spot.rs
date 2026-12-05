@@ -4,16 +4,19 @@
 //! or at the plane that gives the smallest RMS spot averaged over the field,
 //! plus a chosen offset.
 
+use rayon::prelude::*;
+
 use crate::figure::PrimaryFigure;
 use crate::flattener::Flattener;
 use crate::optics::Design;
-use crate::star::spread;
-use crate::trace::{Misalignment, Ray, System};
+use crate::star::{STOPPED, spread};
+use crate::trace::{Misalignment, Ray, Stop, System};
 
 /// Rings of the hexapolar pupil pattern, with 6·k rays on ring k.
 const RINGS: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SensorFocus {
     /// Smallest spot for the star on the tube axis.
     Centre,
@@ -21,7 +24,8 @@ pub enum SensorFocus {
     Field,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FieldExtent {
     /// The field circle the secondary was sized for.
     Design,
@@ -31,7 +35,7 @@ pub enum FieldExtent {
     ApsC,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpotSettings {
     pub focus: SensorFocus,
     pub field: FieldExtent,
@@ -85,6 +89,7 @@ pub fn simulate(
     flattener: Option<&Flattener>,
     figure: Option<&PrimaryFigure>,
     spider_mm: f64,
+    stop: &Stop,
 ) -> Result<SpotDiagram, String> {
     if !settings.focus_offset_mm.is_finite() {
         return Err("The focus offset must be a number.".to_string());
@@ -124,10 +129,19 @@ pub fn simulate(
         FieldExtent::ApsC => sensor_points(design.system_focal_length_mm, 23.6, 15.6),
     };
     for field in fields {
+        if stop.is_stopped() {
+            return Err(STOPPED.to_string());
+        }
         let angle = (field.0 * arcmin, field.1 * arcmin);
         let rays: Vec<Ray> = pupil
-            .iter()
-            .filter_map(|&(x, y)| system.trace_to_exit(x, y, angle))
+            .par_iter()
+            .filter_map(|&(x, y)| {
+                if stop.is_stopped() {
+                    None
+                } else {
+                    system.trace_to_exit(x, y, angle)
+                }
+            })
             .collect();
         // Light the primary collects but the secondary or a lens then loses.
         let collected = pupil
@@ -323,7 +337,7 @@ mod tests {
         mis: &Misalignment,
         settings: &SpotSettings,
     ) -> Result<SpotDiagram, String> {
-        super::simulate(design, mis, settings, None, None, 0.0)
+        super::simulate(design, mis, settings, None, None, 0.0, &Stop::none())
     }
 
     fn at(diagram: &SpotDiagram, cell: (i32, i32)) -> &FieldSpot {
@@ -445,6 +459,7 @@ mod tests {
             Some(&flattener),
             None,
             0.0,
+            &Stop::none(),
         )
         .unwrap();
         assert_eq!(flat.spots.len(), 9);

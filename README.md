@@ -89,10 +89,13 @@ The full-frame sensor without and with the optimised flattener. The corner stars
 | <img src="docs/screenshots/spots-fullframe.png" alt="Full-frame spot diagram without the flattener"> | <img src="docs/screenshots/spots-flattener.png" alt="Full-frame spot diagram with the flattener"> |
 
 ### Files
-- **Save / Open**: the design inputs as JSON.
+- **Save / Open**: the whole session as JSON: the telescope, collimation, spot settings, flattener, primary cell and spider. Older files that contain only the telescope still open.
 - **Open OSLO `.len`**: reads two-mirror lens files as written by mycass and by Heiner Otterstedt's myCassegrain. ISO-8859-1 files and Windows line endings are accepted.
 - **Export OSLO lens**: writes a `.len` file, including the flattener lenses with their glass names when the flattener is on.
+- **Export PDF**: writes a report with the prescription, the optical performance and pictures of the intra-focal, focused and extra-focal star.
 - **Copy report**: puts the text prescription on the clipboard.
+
+Star images and spot diagrams are traced on background threads, so the window stays responsive while a diffraction image is running. Changing the setup cancels the trace that is already in flight.
 
 ## Installation
 

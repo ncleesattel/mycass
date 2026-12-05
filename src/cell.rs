@@ -16,7 +16,7 @@ use crate::optics::Design;
 pub const MESH_RINGS: usize = 8;
 
 /// What the user sets on top of the optical prescription.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CellSetup {
     pub edge_thickness_mm: f64,
     pub glass: Glass,

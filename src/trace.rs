@@ -8,6 +8,37 @@
 //! are negative, the same sign as the OSLO export.
 
 use std::ops::{Add, Mul, Neg, Sub};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A flag the interface sets when a newer simulation should replace this one.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Option<Arc<AtomicBool>>);
+
+impl Stop {
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    /// The flag is shared. Setting it asks the running trace to return early.
+    pub fn flag() -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Self(Some(Arc::clone(&flag))), flag)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Ask the trace that holds a clone of this flag to return early.
+    pub fn cancel(&self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 use crate::figure::PrimaryFigure;
 use crate::flattener::Flattener;
@@ -92,7 +123,7 @@ impl Ray {
 }
 
 /// How the mirrors sit relative to the tube axis, which the camera follows.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Misalignment {
     pub decenter_x_mm: f64,
     pub decenter_y_mm: f64,

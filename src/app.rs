@@ -2,6 +2,7 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -14,10 +15,12 @@ use crate::flattener::{
 };
 use crate::optics::{self, Design, DesignError, DesignInput, DesignKind, FocalDriver};
 use crate::oslo;
+use crate::pdf;
 use crate::report;
+use crate::setup::{self, Setup};
 use crate::spot::{self, FieldExtent, SensorFocus, SpotDiagram, SpotSettings};
 use crate::star::{self, ImageModel, StarImage, StarResult, StarSettings};
-use crate::trace::{Misalignment, Ray, Vec3};
+use crate::trace::{Misalignment, Ray, Stop, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -53,6 +56,39 @@ struct CellOpt {
     result: Result<plop::model::Cell, String>,
 }
 
+/// A star simulation running off the interface thread.
+struct StarJob {
+    input: DesignInput,
+    settings: StarSettings,
+    flattener: Option<Flattener>,
+    figure: Option<PrimaryFigure>,
+    spider_mm: f64,
+    stop: Stop,
+    rx: mpsc::Receiver<Result<StarResult, String>>,
+}
+
+/// A spot diagram running off the interface thread.
+struct SpotJob {
+    input: DesignInput,
+    settings: SpotSettings,
+    flattener: Option<Flattener>,
+    mis: Misalignment,
+    figure: Option<PrimaryFigure>,
+    spider_mm: f64,
+    stop: Stop,
+    rx: mpsc::Receiver<Result<SpotDiagram, String>>,
+}
+
+/// A plate rebuild. Pad-only changes reuse the factored plate on the interface thread.
+struct CellSolve {
+    key: cell::FigureKey,
+    rx: mpsc::Receiver<Result<(plop::fem::Plate, PrimaryFigure), String>>,
+}
+
+struct PdfJob {
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+
 pub struct MyCass {
     input: DesignInput,
     status: String,
@@ -78,6 +114,10 @@ pub struct MyCass {
     spider_on: bool,
     /// Width of each vane, millimetres, from 0.5 to 2.5.
     spider_thickness_mm: f64,
+    star_job: Option<StarJob>,
+    spot_job: Option<SpotJob>,
+    cell_solve: Option<CellSolve>,
+    pdf_job: Option<PdfJob>,
 }
 
 impl MyCass {
@@ -105,7 +145,21 @@ impl MyCass {
             cell_note: None,
             spider_on: true,
             spider_thickness_mm: 1.0,
+            star_job: None,
+            spot_job: None,
+            cell_solve: None,
+            pdf_job: None,
         }
+    }
+
+    fn cancel_traces(&mut self) {
+        if let Some(job) = self.star_job.take() {
+            job.stop.cancel();
+        }
+        if let Some(job) = self.spot_job.take() {
+            job.stop.cancel();
+        }
+        self.cell_solve = None;
     }
 
     /// Vane width the ray trace should use. Zero leaves the pupil clear.
@@ -259,7 +313,10 @@ impl MyCass {
     }
 
     /// Solve the plate when the blank or the cell changed.
-    fn ensure_cell(&mut self, design: &Design) {
+    ///
+    /// Rebuilding the stiffness matrix runs on a worker. Moving a pad only
+    /// backsolves the cached plate, which stays on the interface thread.
+    fn ensure_cell(&mut self, design: &Design, ctx: &egui::Context) {
         self.cell.cell.clamp_params();
         let key = cell::figure_key(design, &self.cell);
         if self
@@ -269,25 +326,53 @@ impl MyCass {
         {
             return;
         }
+        if self.cell_solve.as_ref().is_some_and(|job| job.key == key) {
+            let message = self.cell_solve.as_ref().unwrap().rx.try_recv();
+            match message {
+                Ok(Ok((plate, figure))) => {
+                    self.plate = Some((key.plate.clone(), plate));
+                    self.cell_cache = Some((key, Ok(figure)));
+                    self.cell_solve = None;
+                }
+                Ok(Err(error)) => {
+                    self.plate = None;
+                    self.cell_cache = Some((key, Err(error)));
+                    self.cell_solve = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.cell_solve = None,
+            }
+            return;
+        }
         let plate_ready = self
             .plate
             .as_ref()
             .is_some_and(|(plate_key, _)| plate_key == &key.plate);
-        if !plate_ready {
-            match cell::build_plate(design, &self.cell) {
-                Ok(plate) => self.plate = Some((key.plate.clone(), plate)),
-                Err(error) => {
-                    self.plate = None;
-                    self.cell_cache = Some((key, Err(error)));
-                    return;
-                }
-            }
+        if plate_ready {
+            let result = match self.plate.as_ref() {
+                Some((_, plate)) => cell::figure_from_plate(plate, design, &self.cell),
+                None => Err("The plate model is missing.".to_string()),
+            };
+            self.cell_cache = Some((key, result));
+            return;
         }
-        let result = match self.plate.as_ref() {
-            Some((_, plate)) => cell::figure_from_plate(plate, design, &self.cell),
-            None => Err("The plate model is missing.".to_string()),
-        };
-        self.cell_cache = Some((key, result));
+        let (sender, receiver) = mpsc::channel();
+        let design = design.clone();
+        let setup = self.cell.clone();
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| {
+                let plate = cell::build_plate(&design, &setup)?;
+                let figure = cell::figure_from_plate(&plate, &design, &setup)?;
+                Ok((plate, figure))
+            })();
+            let _ = sender.send(result);
+            repaint.request_repaint();
+        });
+        self.cell_solve = Some(CellSolve { key, rx: receiver });
+        ctx.request_repaint_after(Duration::from_millis(40));
     }
 
     fn spider_section(&mut self, ui: &mut egui::Ui) {
@@ -672,14 +757,27 @@ impl MyCass {
                 self.open();
             }
         });
-        if ui
-            .add_enabled(design.is_ok(), egui::Button::new("Export OSLO lens"))
-            .clicked()
-        {
-            if let Ok(design) = design {
-                self.export_oslo(design);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(design.is_ok(), egui::Button::new("Export OSLO lens"))
+                .clicked()
+            {
+                if let Ok(design) = design {
+                    self.export_oslo(design);
+                }
             }
-        }
+            if ui
+                .add_enabled(
+                    design.is_ok() && self.pdf_job.is_none(),
+                    egui::Button::new("Export PDF"),
+                )
+                .clicked()
+            {
+                if let Ok(design) = design {
+                    self.export_pdf(design);
+                }
+            }
+        });
 
         if let Some(copied) = self.copied_at {
             if copied.elapsed() < Duration::from_secs(2) {
@@ -892,46 +990,107 @@ impl MyCass {
     }
 
     /// Re-run the simulation only when the design or the settings changed.
+    ///
+    /// The trace runs on a worker. A newer request cancels the one in flight,
+    /// and the window keeps the previous image until the new one arrives.
     fn refresh_star(&mut self, ctx: &egui::Context, design: &Design) {
         let figure = self.traced_figure();
+        let flattener = self.active_flattener();
+        let spider_mm = self.spider_mm();
         let fresh = self.star_cache.as_ref().is_some_and(|cache| {
             cache.input == design.input
                 && cache.settings == self.star
-                && cache.flattener == self.active_flattener()
+                && cache.flattener == flattener
                 && cache.figure == figure
-                && cache.spider_mm == self.spider_mm()
+                && cache.spider_mm == spider_mm
         });
         if fresh {
+            if let Some(job) = self.star_job.take() {
+                job.stop.cancel();
+            }
             return;
         }
-        let flattener = self.active_flattener();
-        let spider_mm = self.spider_mm();
-        let result = star::simulate(
-            design,
-            &self.star,
-            flattener.as_ref(),
-            figure.as_ref(),
-            spider_mm,
-        );
-        let textures = result.as_ref().ok().map(|result| {
-            [
-                star_texture(ctx, "intra", &result.intra),
-                star_texture(ctx, "focus", &result.focus),
-                star_texture(ctx, "extra", &result.extra),
-            ]
+        let same = self.star_job.as_ref().is_some_and(|job| {
+            job.input == design.input
+                && job.settings == self.star
+                && job.flattener == flattener
+                && job.figure == figure
+                && job.spider_mm == spider_mm
         });
-        self.star_cache = Some(StarCache {
-            input: design.input.clone(),
+        if same {
+            let message = self.star_job.as_ref().unwrap().rx.try_recv();
+            match message {
+                Ok(result) => {
+                    let job = self.star_job.take().unwrap();
+                    if result.as_ref().is_err_and(|error| error == star::STOPPED) {
+                        return;
+                    }
+                    let textures = result.as_ref().ok().map(|result| {
+                        [
+                            star_texture(ctx, "intra", &result.intra),
+                            star_texture(ctx, "focus", &result.focus),
+                            star_texture(ctx, "extra", &result.extra),
+                        ]
+                    });
+                    self.star_cache = Some(StarCache {
+                        input: job.input,
+                        settings: job.settings,
+                        flattener: job.flattener,
+                        figure: job.figure,
+                        spider_mm: job.spider_mm,
+                        result,
+                        textures,
+                    });
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.star_job = None;
+                }
+            }
+            return;
+        }
+        if let Some(job) = self.star_job.take() {
+            job.stop.cancel();
+        }
+        let (sender, receiver) = mpsc::channel();
+        let stop = Stop::flag().0;
+        let worker_stop = stop.clone();
+        let input = design.input.clone();
+        let design = design.clone();
+        let settings = self.star;
+        let flattener_job = flattener.clone();
+        let figure_job = figure.clone();
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = star::simulate(
+                &design,
+                &settings,
+                flattener_job.as_ref(),
+                figure_job.as_ref(),
+                spider_mm,
+                &worker_stop,
+            );
+            let _ = sender.send(result);
+            repaint.request_repaint();
+        });
+        self.star_job = Some(StarJob {
+            input,
             settings: self.star,
             flattener,
             figure,
             spider_mm,
-            result,
-            textures,
+            stop,
+            rx: receiver,
         });
+        ctx.request_repaint_after(Duration::from_millis(40));
     }
 
     fn star_view(&self, ui: &mut egui::Ui) {
+        if self.star_job.is_some() {
+            ui.label(egui::RichText::new("Computing the star…").strong());
+        }
         let Some(cache) = &self.star_cache else {
             return;
         };
@@ -1041,12 +1200,21 @@ impl MyCass {
                     .color(ui.visuals().warn_fg_color),
                 );
             }
-            None => {}
+            None => {
+                if self.cell_solve.is_some() {
+                    ui.label(
+                        egui::RichText::new("Solving the primary cell…")
+                            .weak()
+                            .small(),
+                    );
+                }
+            }
         }
     }
 
     fn spot_panel(&mut self, ui: &mut egui::Ui, design: &Design) {
-        self.refresh_spots(design);
+        let ctx = ui.ctx().clone();
+        self.refresh_spots(&ctx, design);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(220.0);
@@ -1131,40 +1299,100 @@ impl MyCass {
         }
     }
 
-    fn refresh_spots(&mut self, design: &Design) {
+    fn refresh_spots(&mut self, ctx: &egui::Context, design: &Design) {
         let figure = self.traced_figure();
+        let flattener = self.active_flattener();
+        let spider_mm = self.spider_mm();
         let fresh = self.spot_cache.as_ref().is_some_and(|cache| {
             cache.input == design.input
                 && cache.settings == self.spot
                 && cache.mis == self.star.mis
-                && cache.flattener == self.active_flattener()
+                && cache.flattener == flattener
                 && cache.figure == figure
-                && cache.spider_mm == self.spider_mm()
+                && cache.spider_mm == spider_mm
         });
         if fresh {
+            if let Some(job) = self.spot_job.take() {
+                job.stop.cancel();
+            }
             return;
         }
-        let flattener = self.active_flattener();
-        let spider_mm = self.spider_mm();
-        self.spot_cache = Some(SpotCache {
-            input: design.input.clone(),
-            settings: self.spot,
-            flattener,
-            mis: self.star.mis,
-            figure: figure.clone(),
-            spider_mm,
-            result: spot::simulate(
-                design,
-                &self.star.mis,
-                &self.spot,
-                flattener.as_ref(),
-                figure.as_ref(),
-                spider_mm,
-            ),
+        let same = self.spot_job.as_ref().is_some_and(|job| {
+            job.input == design.input
+                && job.settings == self.spot
+                && job.mis == self.star.mis
+                && job.flattener == flattener
+                && job.figure == figure
+                && job.spider_mm == spider_mm
         });
+        if same {
+            let message = self.spot_job.as_ref().unwrap().rx.try_recv();
+            match message {
+                Ok(result) => {
+                    let job = self.spot_job.take().unwrap();
+                    if result.as_ref().is_err_and(|error| error == star::STOPPED) {
+                        return;
+                    }
+                    self.spot_cache = Some(SpotCache {
+                        input: job.input,
+                        settings: job.settings,
+                        flattener: job.flattener,
+                        mis: job.mis,
+                        figure: job.figure,
+                        spider_mm: job.spider_mm,
+                        result,
+                    });
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.spot_job = None,
+            }
+            return;
+        }
+        if let Some(job) = self.spot_job.take() {
+            job.stop.cancel();
+        }
+        let (sender, receiver) = mpsc::channel();
+        let stop = Stop::flag().0;
+        let worker_stop = stop.clone();
+        let input = design.input.clone();
+        let design = design.clone();
+        let settings = self.spot;
+        let mis = self.star.mis;
+        let flattener_job = flattener.clone();
+        let figure_job = figure.clone();
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = spot::simulate(
+                &design,
+                &mis,
+                &settings,
+                flattener_job.as_ref(),
+                figure_job.as_ref(),
+                spider_mm,
+                &worker_stop,
+            );
+            let _ = sender.send(result);
+            repaint.request_repaint();
+        });
+        self.spot_job = Some(SpotJob {
+            input,
+            settings,
+            flattener,
+            mis,
+            figure,
+            spider_mm,
+            stop,
+            rx: receiver,
+        });
+        ctx.request_repaint_after(Duration::from_millis(40));
     }
 
     fn spot_view(&self, ui: &mut egui::Ui) {
+        if self.spot_job.is_some() {
+            ui.label(egui::RichText::new("Computing the spots…").strong());
+        }
         let Some(cache) = &self.spot_cache else {
             return;
         };
@@ -1253,28 +1481,45 @@ impl MyCass {
         }
     }
 
+    fn current_setup(&mut self) -> Setup {
+        optics::sync_driver(&mut self.input);
+        Setup {
+            mycass_setup: setup::VERSION,
+            design: self.input.clone(),
+            collimation: self.star,
+            spots: self.spot,
+            flattener_on: self.flattener_on,
+            spacing_offset_mm: self.spacing_offset_mm,
+            flattener: self.flattener.as_ref().map(|(_, report)| report.clone()),
+            cell_on: self.cell_on,
+            cell: self.cell.clone(),
+            spider_on: self.spider_on,
+            spider_thickness_mm: self.spider_thickness_mm,
+        }
+    }
+
     fn save(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Save design")
+            .set_title("Save setup")
             .set_file_name("cassegrain.json")
             .add_filter("JSON", &["json"])
             .save_file()
         else {
             return;
         };
-        optics::sync_driver(&mut self.input);
-        match serde_json::to_string_pretty(&self.input) {
+        let setup = self.current_setup();
+        match setup::to_json(&setup) {
             Ok(text) => match std::fs::write(&path, text + "\n") {
                 Ok(()) => self.status = format!("Saved {}", path.display()),
                 Err(error) => self.status = format!("Could not save: {error}"),
             },
-            Err(error) => self.status = format!("Could not encode the design: {error}"),
+            Err(error) => self.status = error,
         }
     }
 
     fn open(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Open design")
+            .set_title("Open setup")
             .add_filter("Designs", &["json", "len"])
             .add_filter("JSON", &["json"])
             .add_filter("OSLO lens", &["len"])
@@ -1285,20 +1530,218 @@ impl MyCass {
         let is_len = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("len"));
-        match std::fs::read(&path) {
-            Ok(bytes) => match if is_len {
-                oslo::parse_len(&oslo::decode(&bytes))
-            } else {
-                serde_json::from_slice::<DesignInput>(&bytes).map_err(|error| error.to_string())
-            } {
-                Ok(mut input) => {
-                    optics::sync_driver(&mut input);
-                    self.input = input;
-                    self.status = format!("Opened {}", path.display());
+        let loaded = match std::fs::read(&path) {
+            Ok(bytes) if is_len => {
+                oslo::parse_len(&oslo::decode(&bytes)).map(setup::Loaded::Design)
+            }
+            Ok(bytes) => setup::parse(&bytes),
+            Err(error) => {
+                self.status = format!("Could not open the file: {error}");
+                return;
+            }
+        };
+        match loaded {
+            Ok(setup::Loaded::Setup(setup)) => {
+                self.apply_setup(setup);
+                self.status = format!("Opened {}", path.display());
+            }
+            Ok(setup::Loaded::Design(input)) => {
+                self.apply_design(input);
+                self.status = format!("Opened {}", path.display());
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn apply_setup(&mut self, setup: Setup) {
+        self.cancel_traces();
+        self.input = setup.design;
+        optics::sync_driver(&mut self.input);
+        self.star = setup.collimation;
+        self.spot = setup.spots;
+        self.flattener_on = setup.flattener_on;
+        self.spacing_offset_mm = setup.spacing_offset_mm;
+        self.flattener = setup.flattener.map(|report| (self.input.clone(), report));
+        self.cell_on = setup.cell_on;
+        self.cell = setup.cell;
+        self.spider_on = setup.spider_on;
+        self.spider_thickness_mm = setup.spider_thickness_mm;
+        self.star_cache = None;
+        self.spot_cache = None;
+        self.cell_cache = None;
+        self.plate = None;
+        self.flattener_error = None;
+        self.cell_note = None;
+    }
+
+    fn apply_design(&mut self, mut input: DesignInput) {
+        self.cancel_traces();
+        optics::sync_driver(&mut input);
+        self.input = input;
+        self.star_cache = None;
+        self.spot_cache = None;
+        self.cell_cache = None;
+        self.plate = None;
+    }
+
+    fn report_text(&self, design: &Design) -> String {
+        let mut text = report::report(design);
+        text.push_str("\nSession\n");
+        if let Some(cache) = &self.star_cache {
+            if cache.input == design.input && cache.settings == self.star {
+                if let Ok(result) = &cache.result {
+                    text.push_str(&format!(
+                        "  Best focus shift          {:+.4} mm\n  \
+                         Pointing correction       {:.2} arcsec\n  \
+                         RMS spot at best focus    {:.2} µm\n",
+                        result.focus_shift_mm, result.pointing_shift_arcsec, result.rms_spot_um
+                    ));
                 }
-                Err(error) => self.status = format!("Could not read the design: {error}"),
+            }
+        }
+        if let Some(cache) = &self.spot_cache {
+            if cache.input == design.input && cache.settings == self.spot {
+                if let Ok(diagram) = &cache.result {
+                    if let Some(centre) = diagram.spots.iter().find(|spot| spot.cell == (0, 0)) {
+                        text.push_str(&format!(
+                            "  Centre spot RMS           {:.2} µm\n",
+                            centre.rms_um
+                        ));
+                    }
+                }
+            }
+        }
+        if self.cell_on {
+            match self.cell_cache.as_ref().map(|(_, result)| result) {
+                Some(Ok(figure)) => text.push_str(&format!(
+                    "  Cell sag after refocus    {:.1} nm RMS\n",
+                    figure.rms_refocus_nm
+                )),
+                Some(Err(error)) => {
+                    text.push_str(&format!("  Cell sag                  {error}\n"))
+                }
+                None => text.push_str("  Cell sag                  solving\n"),
+            }
+        }
+        if self.spider_on {
+            text.push_str(&format!(
+                "  Spider vanes              {:.2} mm, four vanes along x and y\n",
+                self.spider_mm()
+            ));
+        }
+        if self.flattener_on {
+            text.push_str(&format!(
+                "  Flattener spacing offset  {:+.2} mm\n",
+                self.spacing_offset_mm
+            ));
+        }
+        text
+    }
+
+    fn star_pictures(&self, design: &Design) -> Option<Vec<pdf::Picture>> {
+        let cache = self.star_cache.as_ref()?;
+        if cache.input != design.input
+            || cache.settings != self.star
+            || cache.flattener != self.active_flattener()
+            || cache.figure != self.traced_figure()
+            || cache.spider_mm != self.spider_mm()
+        {
+            return None;
+        }
+        let result = cache.result.as_ref().ok()?;
+        let travel = self.star.defocus_mm.abs();
+        Some(vec![
+            pdf::Picture {
+                caption: format!("intra-focal  -{travel:.2} mm"),
+                image: result.intra.clone(),
             },
-            Err(error) => self.status = format!("Could not open the file: {error}"),
+            pdf::Picture {
+                caption: "best focus".to_string(),
+                image: result.focus.clone(),
+            },
+            pdf::Picture {
+                caption: format!("extra-focal  +{travel:.2} mm"),
+                image: result.extra.clone(),
+            },
+        ])
+    }
+
+    fn export_pdf(&mut self, design: &Design) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export PDF report")
+            .set_file_name("cassegrain.pdf")
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        let body = self.report_text(design);
+        let cached = self.star_pictures(design);
+        let design = design.clone();
+        let settings = self.star;
+        let flattener = self.active_flattener();
+        let figure = self.traced_figure();
+        let spider_mm = self.spider_mm();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let pictures = if let Some(pictures) = cached {
+                pictures
+            } else {
+                match star::simulate(
+                    &design,
+                    &settings,
+                    flattener.as_ref(),
+                    figure.as_ref(),
+                    spider_mm,
+                    &Stop::none(),
+                ) {
+                    Ok(result) => {
+                        let travel = settings.defocus_mm.abs();
+                        vec![
+                            pdf::Picture {
+                                caption: format!("intra-focal  -{travel:.2} mm"),
+                                image: result.intra,
+                            },
+                            pdf::Picture {
+                                caption: "best focus".to_string(),
+                                image: result.focus,
+                            },
+                            pdf::Picture {
+                                caption: format!("extra-focal  +{travel:.2} mm"),
+                                image: result.extra,
+                            },
+                        ]
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                }
+            };
+            let _ = sender.send(pdf::write(&path, "mycass", &body, &pictures));
+        });
+        self.pdf_job = Some(PdfJob { rx: receiver });
+        self.status = "Writing the report…".to_string();
+    }
+
+    fn poll_pdf(&mut self) {
+        let Some(job) = &self.pdf_job else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok(Ok(())) => {
+                self.pdf_job = None;
+                self.status = "Exported the PDF report.".to_string();
+            }
+            Ok(Err(error)) => {
+                self.pdf_job = None;
+                self.status = error;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pdf_job = None;
+                self.status = "The report stopped before the file was written.".to_string();
+            }
         }
     }
 
@@ -1323,9 +1766,13 @@ impl eframe::App for MyCass {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_flattener(ui.ctx());
         self.poll_cell(ui.ctx());
+        self.poll_pdf();
+        if self.pdf_job.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        }
         let design = optics::compute(&self.input);
         if let Ok(design) = &design {
-            self.ensure_cell(design);
+            self.ensure_cell(design, ui.ctx());
         }
         egui::Panel::left("inputs")
             .default_size(300.0)
